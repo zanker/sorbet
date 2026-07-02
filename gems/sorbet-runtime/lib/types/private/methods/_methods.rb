@@ -524,8 +524,12 @@ module T::Private::Methods
   end
 
   private_class_method def self.unwrap_method(mod, signature, original_method)
-    maybe_wrapped_method = CallValidation.wrap_method_if_needed(mod, signature, original_method)
-    @signatures_by_method[method_to_key(maybe_wrapped_method)] = signature
+    CallValidation.dispatch_wrap(mod, signature, original_method)
+    # Every `dispatch_wrap` branch defines its replacement directly on `mod`, so the registry key
+    # is exactly `[mod, signature.method_name]` -- build it directly rather than paying for the
+    # `mod.instance_method` re-fetch that `CallValidation.wrap_method_if_needed` does for its
+    # public UnboundMethod-returning contract.
+    @signatures_by_method[method_owner_and_name_to_key(mod, signature.method_name)] = signature
   end
 
   def self.has_sig_block_for_method(method)

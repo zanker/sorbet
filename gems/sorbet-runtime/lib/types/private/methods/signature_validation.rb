@@ -107,10 +107,13 @@ module T::Private::Methods::SignatureValidation
   end
 
   def self.validate_override_mode(signature, super_signature)
-    case signature.mode
-    when *Modes::OVERRIDE_MODES
+    mode = signature.mode
+    # `Array#include?` avoids the per-call splat-array allocation that `when
+    # *Modes::OVERRIDE_MODES` would otherwise incur (the modes are frozen
+    # strings, so `include?`'s `==` matches `case/when`'s `===` exactly).
+    if Modes::OVERRIDE_MODES.include?(mode)
       # Peaceful
-    when Modes.abstract
+    elsif mode == Modes.abstract
       # Either the parent method is abstract, or it's not.
       #
       # If it's abstract, we want to allow overriding abstract with abstract to
@@ -123,7 +126,7 @@ module T::Private::Methods::SignatureValidation
       #
       # Therefore:
       # Peaceful (mostly)
-    when *Modes::NON_OVERRIDE_MODES
+    elsif Modes::NON_OVERRIDE_MODES.include?(mode)
       if super_signature.mode == Modes.standard
         # Peaceful
       elsif super_signature.mode == Modes.abstract
@@ -136,13 +139,12 @@ module T::Private::Methods::SignatureValidation
               "  Child definition:  #{signature.method_desc}\n"
       end
     else
-      raise "Unexpected mode: #{signature.mode}. Please report this bug at https://github.com/sorbet/sorbet/issues"
+      raise "Unexpected mode: #{mode}. Please report this bug at https://github.com/sorbet/sorbet/issues"
     end
   end
 
-  def self.validate_non_override_mode(mode, method_name, method, source_loc=method.source_location)
-    case mode
-    when Modes.override
+  def self.validate_non_override_mode(mode, method_name, method, source_loc=Methods::ARG_NOT_PROVIDED)
+    if mode == Modes.override
       if method_name == :each && method.owner < Enumerable
         # Enumerable#each is the only method in Sorbet's RBI payload that defines an abstract method.
         # Enumerable#each does not actually exist at runtime, but it is required to be implemented by
@@ -153,11 +155,14 @@ module T::Private::Methods::SignatureValidation
         # This is a one-off hack, and we should think carefully before adding more methods here.
         nil
       else
+        # Only compute the (allocating) default here, on the error path; an explicit `nil` from a
+        # caller (meaning "no location available") must still flow through as `nil`.
+        source_loc = method.source_location if source_loc.equal?(Methods::ARG_NOT_PROVIDED)
         raise "You marked `#{method_name}` as #{pretty_mode(mode)}, but that method doesn't already exist in this class/module to be overridden.\n" \
           "  Either check for typos and for missing includes or super classes to make the parent method shows up\n" \
           "  ... or remove #{pretty_mode(mode)} here: #{T::Private::Methods::Signature.method_desc(method, method_name, source_loc)}\n"
       end
-    when Modes.standard, *Modes::NON_OVERRIDE_MODES
+    elsif Modes::NON_OVERRIDE_MODES.include?(mode)
       # Peaceful
       nil
     else

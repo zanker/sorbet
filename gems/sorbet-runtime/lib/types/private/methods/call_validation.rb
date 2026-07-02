@@ -16,6 +16,17 @@ module T::Private::Methods::CallValidation
   # @param method_sig [T::Private::Methods::Signature]
   # @return [UnboundMethod] the new wrapper method (or the original one if we didn't wrap it)
   def self.wrap_method_if_needed(mod, method_sig, original_method)
+    dispatch_wrap(mod, method_sig, original_method)
+    # Return the newly created method (or the original one if we didn't replace it)
+    mod.instance_method(method_sig.method_name)
+  end
+
+  # Does the same dispatch as `wrap_method_if_needed`, minus the trailing `mod.instance_method`
+  # re-fetch. `Methods.unwrap_method` only needs the side effect (some method landing on `mod`
+  # under `method_sig.method_name`) plus the registry key, and every branch below defines its
+  # replacement directly on `mod`, so that key is exactly `[mod, method_sig.method_name]` --
+  # `unwrap_method` derives it without paying for the fetch.
+  def self.dispatch_wrap(mod, method_sig, original_method)
     original_visibility = T::Private::ClassUtils.visibility_method_name(mod, method_sig.method_name)
     if method_sig.mode == T::Private::Methods::Modes.abstract
       create_abstract_wrapper(mod, method_sig.method_name, original_visibility)
@@ -36,8 +47,6 @@ module T::Private::Methods::CallValidation
         end
       end
     end
-    # Return the newly created method (or the original one if we didn't replace it)
-    mod.instance_method(method_sig.method_name)
   end
 
   @is_allowed_to_have_fast_path = true
@@ -73,13 +82,16 @@ module T::Private::Methods::CallValidation
 
   def self.create_validator_method(mod, original_method, method_sig, original_visibility)
     # Wrapper-shape decisions must read the parameters of the method actually being wrapped, not
-    # `method_sig.parameters` (captured at sig-build time). The two diverge when a sig'd method is
-    # re-wrapped over a different implementation: a stub redefined as `def m(*args, **kwargs, &blk)`
-    # then re-validated against the original fixed-arity sig would otherwise pick a fixed-arity wrapper,
-    # which binds args to named positionals and forwards them without the `ruby2_keywords` flag, turning
-    # a trailing `key: val` into a positional hash. Reading from `original_method` costs one array per
-    # wrap, off the hot path.
-    parameters = original_method.parameters
+    # unconditionally `method_sig.parameters` (captured at sig-build time). The two diverge when a
+    # sig'd method is re-wrapped over a different implementation: a stub redefined as
+    # `def m(*args, **kwargs, &blk)` then re-validated against the original fixed-arity sig would
+    # otherwise pick a fixed-arity wrapper, which binds args to named positionals and forwards them
+    # without the `ruby2_keywords` flag, turning a trailing `key: val` into a positional hash. On the
+    # common path -- first wrap, where `original_method` is the very method the Signature was built
+    # from -- `method_sig.parameters` already *is* that method's parameters, so reuse it instead of
+    # re-deriving the same array; only pay for a fresh `original_method.parameters` when wrapping over
+    # a genuinely different implementation.
+    parameters = original_method.equal?(method_sig.method) ? method_sig.parameters : original_method.parameters
     # Signature-only facts (independent of `parameters` and the live fast-path flag), computed once
     # per Signature and reused across every re-wrap. See `Signature#wrapper_shape`.
     can_skip_block_type, all_args_simple, return_is_simple, return_is_void, return_is_ignorable =
