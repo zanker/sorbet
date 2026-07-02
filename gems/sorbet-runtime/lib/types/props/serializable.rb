@@ -240,11 +240,13 @@ module T::Props::Serializable::DecoratorMethods
   # T::Props::Serializable::ClassMethods#from_hash/#from_hash! are a fast path that
   # allocates + deserializes directly instead of hopping through the decorator. That
   # is only correct when the decorator hasn't overridden #from_hash (via a plugin's
-  # DecoratorMethods). When it has, install class-level from_hash/from_hash! that
-  # restore the decorator hop so the override keeps taking effect. Called at
-  # prop-definition and plugin-application time (a finite number of times per class,
-  # mirroring the prop_get/prop_set owner-check seam); subclasses inherit the
-  # delegating methods, which resolve `decorator` against the subclass at call time.
+  # DecoratorMethods). When it has, extend DecoratorFromHash onto the class so the
+  # class-level from_hash/from_hash! restore the decorator hop and the override keeps
+  # taking effect. Called at prop-definition and plugin-application time (a finite
+  # number of times per class, mirroring the prop_get/prop_set owner-check seam);
+  # extend is idempotent, subclasses inherit the delegating methods through the
+  # singleton chain, and a user's own `def self.from_hash; super; end` still resolves
+  # `super` to the decorator hop rather than to the fast path.
   def plugin(mod)
     super
     maybe_specialize_from_hash
@@ -253,18 +255,7 @@ module T::Props::Serializable::DecoratorMethods
   private def maybe_specialize_from_hash
     return if method(:from_hash).owner == T::Props::Serializable::DecoratorMethods
 
-    klass = decorated_class
-    # Skip if from_hash is already defined directly on the class's singleton, either
-    # by a previous call here (idempotent) or by a user's own `def self.from_hash`
-    # (which we must not clobber).
-    return if klass.singleton_class.instance_methods(false).include?(:from_hash)
-
-    klass.define_singleton_method(:from_hash) do |hash, strict=false|
-      decorator.from_hash(hash, strict)
-    end
-    klass.define_singleton_method(:from_hash!) do |hash|
-      decorator.from_hash(hash, true)
-    end
+    decorated_class.extend(T::Props::Serializable::DecoratorFromHash)
   end
 
   private def generate_serialize_source
@@ -411,6 +402,21 @@ end
 
 ##############################################
 
+# Extended (via maybe_specialize_from_hash) onto classes whose decorator has
+# overridden #from_hash through a plugin's DecoratorMethods. Restores the decorator
+# hop that the ClassMethods fast path skips. Extended rather than defined directly on
+# the singleton so it sits below a user's own `def self.from_hash` (letting `super`
+# chain into it) and above the ClassMethods fast path.
+module T::Props::Serializable::DecoratorFromHash
+  def from_hash(hash, strict=false)
+    decorator.from_hash(hash, strict)
+  end
+
+  def from_hash!(hash)
+    decorator.from_hash(hash, true)
+  end
+end
+
 # NB: This must stay in the same file where T::Props::Serializable is defined due to
 # T::Props::Decorator#apply_plugin; see https://git.corp.stripe.com/stripe-internal/pay-server/blob/fc7f15593b49875f2d0499ffecfd19798bac05b3/chalk/odm/lib/chalk-odm/document_decorator.rb#L716-L717
 module T::Props::Serializable::ClassMethods
@@ -425,7 +431,7 @@ module T::Props::Serializable::ClassMethods
   # {T::Props::Serializable::DecoratorMethods#from_hash} to skip the hop through
   # the decorator (paid again for every nested subdoc). It is only valid when the
   # decorator hasn't overridden `#from_hash`; when it has, `maybe_specialize_from_hash`
-  # installs a class-level `from_hash`/`from_hash!` that restores the decorator hop.
+  # extends `DecoratorFromHash` onto the class to restore the decorator hop.
   # `#deserialize` stays a virtual call so user overrides of it keep working.
   # @return [Serializable]
   def from_hash(hash, strict=false)
