@@ -15,7 +15,10 @@ module T::Types
     end
 
     def build_type
-      type
+      # Also forces @element_raw_type, so it's available even on instances that get
+      # frozen right after construction (e.g. TypedArray::Untyped::Private::INSTANCE),
+      # since element_raw_type can't lazily set an ivar on a frozen instance.
+      element_raw_type
       nil
     end
 
@@ -33,24 +36,45 @@ module T::Types
       obj.is_a?(Enumerable)
     end
 
+    # Snapshot of the element type's raw module, when it's a plain Simple type (whose
+    # recursively_valid? is exactly `obj.is_a?(raw_type)`), so the Array/Set/Range walks
+    # below can skip a method dispatch per element. `false` when inapplicable.
+    # instance_of? (not is_a?) excludes Simple subclasses that override valid?/
+    # recursively_valid?. Mirrors Union's @member_modules snapshot (union.rb).
+    private def element_raw_type
+      raw = @element_raw_type
+      return raw unless raw.nil?
+      t = type
+      @element_raw_type = t.instance_of?(Simple) ? t.raw_type : false
+    end
+
     # overrides Base
     def recursively_valid?(obj)
       return false unless obj.is_a?(Enumerable)
       case obj
       when Array
-        element_type = type
+        raw = element_raw_type
         length = obj.count
         index = 0
-        while index < length
-          return false unless element_type.recursively_valid?(obj[index])
-          index += 1
+        if raw
+          while index < length
+            return false unless obj[index].is_a?(raw)
+            index += 1
+          end
+        else
+          element_type = type
+          while index < length
+            return false unless element_type.recursively_valid?(obj[index])
+            index += 1
+          end
         end
         true
       when Hash
         type_ = self.type
         return false unless type_.is_a?(FixedArray)
-        key_type, value_type = type_.types
-        return false if key_type.nil? || value_type.nil? || type_.types.size > 2
+        types_ = type_.types
+        key_type, value_type = types_
+        return false if key_type.nil? || value_type.nil? || types_.size > 2
         obj.each_pair do |key, val|
           # Some objects (I'm looking at you Rack::Utils::HeaderHash) don't
           # iterate over a [key, value] array, so we can't just use the type.recursively_valid?(v)
@@ -71,12 +95,25 @@ module T::Types
         # boundlessness, it does not express a type. For example `(nil...nil)` is not a T::Range[NilClass], its a range
         # of unknown types (T::Range[T.untyped]).
         # Similarly, `(nil...1)` is not a `T::Range[T.nilable(Integer)]`, it's a boundless range of Integer.
-        (obj.begin.nil? || type.recursively_valid?(obj.begin)) && (obj.end.nil? || type.recursively_valid?(obj.end))
-      when Set
-        obj.each do |item|
-          return false unless type.recursively_valid?(item)
+        raw = element_raw_type
+        if raw
+          (obj.begin.nil? || obj.begin.is_a?(raw)) && (obj.end.nil? || obj.end.is_a?(raw))
+        else
+          element_type = type
+          (obj.begin.nil? || element_type.recursively_valid?(obj.begin)) && (obj.end.nil? || element_type.recursively_valid?(obj.end))
         end
-
+      when Set
+        raw = element_raw_type
+        if raw
+          obj.each do |item|
+            return false unless item.is_a?(raw)
+          end
+        else
+          element_type = type
+          obj.each do |item|
+            return false unless element_type.recursively_valid?(item)
+          end
+        end
         true
       else
         # We don't check the enumerable since it isn't guaranteed to be
