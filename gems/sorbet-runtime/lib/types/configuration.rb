@@ -443,15 +443,21 @@ module T::Configuration
 
   # Identity-keyed mirror of `@default_scalar_types`, used by
   # T::Props::CustomType.scalar_type? to skip `Class#name` and String hashing
-  # on its hot path. Returns nil if `scalar_types=` has customized the list,
-  # so callers must fall back to the name-keyed `scalar_types` walk.
+  # on its hot path. Returns nil (so callers fall back to the name-keyed
+  # `scalar_types` walk) when either `scalar_types=` has customized the list or
+  # the hash cannot yet be built.
   #
-  # Built lazily (rather than as a top-level constant) because this file is
-  # required before `T::Enum` is defined; by the time any caller can reach
-  # `scalar_type?`, the full gem is loaded and `T::Enum` exists.
+  # Built lazily rather than as a top-level constant: this file is required
+  # (line ~19 of sorbet-runtime.rb) long before `types/enum` defines the
+  # `T::Enum` class. If anything reaches here during that window we must not
+  # reference the not-yet-defined `T::Enum` constant, nor memoize a hash that
+  # is missing it, so we bail to the name-keyed walk until `T::Enum` exists.
   def self.scalar_types_by_identity
     return nil if @scalar_types
-    @scalar_types_by_identity ||= {
+    return @scalar_types_by_identity if @scalar_types_by_identity
+    return nil unless defined?(T::Enum)
+
+    @scalar_types_by_identity = {
       NilClass => true,
       TrueClass => true,
       FalseClass => true,
