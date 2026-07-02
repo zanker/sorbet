@@ -35,9 +35,13 @@ module T::Props::Utils
     end
   end
 
-  # deep_clone_object with freeze: true.
+  # deep_clone_object with freeze: true. String (the most common serialized
+  # scalar; see comment on deep_clone above) is tested first for the same
+  # reason.
   def self.deep_clone_freeze(what)
     result = case what
+    when String
+      what.clone
     when true, false, Symbol, NilClass, Numeric
       what
     when Array
