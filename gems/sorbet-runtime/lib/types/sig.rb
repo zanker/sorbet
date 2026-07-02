@@ -96,6 +96,11 @@ module T::Sig
   # {T::Helpers}
   T::Sig::WithoutRuntime.sig { params(arg0: T.nilable(Symbol), blk: T.proc.bind(T::Private::Methods::DeclBuilder).void).void }
   def sig(arg0=nil, &blk)
-    T::Private::Methods.declare_sig(T.unsafe(self), Kernel.caller_locations(1, 1)&.first, arg0, &blk)
+    # Only the custom sig_builder_error_handler contract promises a real
+    # Thread::Backtrace::Location, so only capture one eagerly when such a
+    # handler is installed. Otherwise the location is derived lazily from the
+    # sig block on the (cold) error path, saving ~3 allocations per declaration.
+    loc = T::Configuration.sig_builder_error_handler_set? ? Kernel.caller_locations(1, 1)&.first : nil
+    T::Private::Methods.declare_sig(T.unsafe(self), loc, arg0, &blk)
   end
 end

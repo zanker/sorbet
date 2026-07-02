@@ -204,6 +204,15 @@ module T::Configuration
     nil
   end
 
+  # True when a custom sig_builder_error_handler is installed. T::Sig#sig uses
+  # this to decide whether it must eagerly capture its caller location: a custom
+  # handler is documented to receive a real Thread::Backtrace::Location, whereas
+  # the default handler only needs a path:lineno that can be derived lazily from
+  # the sig block on the error path.
+  def self.sig_builder_error_handler_set?
+    !@sig_builder_error_handler.nil?
+  end
+
   @sig_validation_error_handler = nil
   # Set a handler to handle sig validation errors.
   #
