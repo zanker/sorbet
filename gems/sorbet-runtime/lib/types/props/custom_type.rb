@@ -96,8 +96,24 @@ module T::Props
     def self.valid_serialization?(val)
       case val
       when Array
-        val.each do |v|
-          return false unless scalar_type?(v)
+        # Hoist the `scalar_types_by_identity` lookup (method dispatch + memo
+        # read) out of the per-element loop; `scalar_type?` would otherwise
+        # re-run it for every element. Falls back to the per-element
+        # `scalar_type?` call when the identity map isn't available (custom
+        # `scalar_types=` config), matching `scalar_type?`'s own fallback.
+        if (identity_types = T::Configuration.scalar_types_by_identity)
+          val.each do |v|
+            klass = v.class
+            until klass.nil?
+              break if identity_types[klass]
+              klass = klass.superclass
+            end
+            return false if klass.nil?
+          end
+        else
+          val.each do |v|
+            return false unless scalar_type?(v)
+          end
         end
 
         true
