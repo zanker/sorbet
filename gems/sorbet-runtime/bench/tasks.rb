@@ -6,6 +6,7 @@ require_relative 'setters'
 require_relative 'constructor'
 require_relative 'deserialize'
 require_relative 'prop_definition'
+require_relative 'prop_memory'
 require_relative 'prop_validation'
 require_relative 'serialize'
 require_relative 'serialize_custom_type'
@@ -38,6 +39,10 @@ namespace :bench do
 
   task :prop_definition do
     SorbetBenchmarks::PropDefinition.run
+  end
+
+  task :prop_memory do
+    SorbetBenchmarks::PropMemory.run
   end
 
   task :prop_validation do
