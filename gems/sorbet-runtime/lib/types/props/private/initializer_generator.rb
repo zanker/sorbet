@@ -35,7 +35,7 @@ module T::Props
       # overridden away from the stock modules, or when any prop name is not a
       # plain identifier (hyphens are valid in prop names but not in ivar/def
       # syntax).
-      sig do
+      T::Sig::WithoutRuntime.sig do
         params(
           cls: T::Module[T.anything],
           props_with_defaults: T::Hash[Symbol, T::Props::Private::ApplyDefault],
@@ -88,12 +88,12 @@ module T::Props
         RUBY
       end
 
-      sig { params(prop: Symbol).returns(T::Boolean).checked(:never) }
+      T::Sig::WithoutRuntime.sig { params(prop: Symbol).returns(T::Boolean).checked(:never) }
       private_class_method def self.safe_name?(prop)
         !!T::Props::Decorator::SAFE_LITERAL_DEF_NAME.match?(prop.to_s)
       end
 
-      sig { returns(String).checked(:never) }
+      T::Sig::WithoutRuntime.sig { returns(String).checked(:never) }
       private_class_method def self.delegating_source
         <<~RUBY
           def __t_props_generated_initialize(hash)
@@ -104,7 +104,7 @@ module T::Props
         RUBY
       end
 
-      sig do
+      T::Sig::WithoutRuntime.sig do
         params(prop: Symbol, apply_default: T::Props::Private::ApplyDefault, idx: Integer)
           .returns(String)
           .checked(:never)
@@ -120,7 +120,7 @@ module T::Props
         RUBY
       end
 
-      sig do
+      T::Sig::WithoutRuntime.sig do
         params(prop: Symbol, apply_default: T::Props::Private::ApplyDefault, idx: Integer)
           .returns(String)
           .checked(:never)
@@ -149,7 +149,7 @@ module T::Props
         end
       end
 
-      sig { params(prop: Symbol, idx: Integer).returns(String).checked(:never) }
+      T::Sig::WithoutRuntime.sig { params(prop: Symbol, idx: Integer).returns(String).checked(:never) }
       private_class_method def self.weak_without_default_part(prop, idx)
         <<~RUBY
           if hash.key?(:#{prop})
@@ -159,7 +159,7 @@ module T::Props
         RUBY
       end
 
-      sig { params(prop: Symbol, idx: Integer).returns(String).checked(:never) }
+      T::Sig::WithoutRuntime.sig { params(prop: Symbol, idx: Integer).returns(String).checked(:never) }
       private_class_method def self.constructor_without_default_part(prop, idx)
         <<~RUBY
           begin
