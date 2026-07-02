@@ -70,14 +70,18 @@ module T::Props
         props_with_defaults.each_pair do |prop, apply_default|
           idx = data.size
           data << apply_default
-          parts << with_default_part(prop, apply_default, idx, all_props[prop])
+          rules = all_props[prop]
+          type_idx = maybe_store_recursively_valid_type(data, rules)
+          parts << with_default_part(prop, apply_default, idx, rules, type_idx)
         end
 
         props_without_defaults.each_pair do |prop, bound_setter|
           idx = data.size
           data << bound_setter
+          rules = all_props[prop]
           parts << if without_defaults_semantics == CONSTRUCTOR
-            constructor_without_default_part(prop, idx, all_props[prop])
+            type_idx = maybe_store_recursively_valid_type(data, rules)
+            constructor_without_default_part(prop, idx, rules, type_idx)
           else
             weak_without_default_part(prop, idx)
           end
@@ -103,6 +107,27 @@ module T::Props
         !!T::Props::Decorator::SAFE_LITERAL_DEF_NAME.match?(prop.to_s)
       end
 
+      # If `rules` names a complex (non-Simple) prop whose setter is the plain
+      # validate-free `non_nil_proc`, append its non-nil type object to `data`
+      # and return the index the generated source can read it back from (for an
+      # inlined `recursively_valid?` check). Returns nil -- and stores nothing --
+      # otherwise, leaving the prop on its existing bound-proc path.
+      T::Sig::WithoutRuntime.sig do
+        params(data: T::Array[T.anything], rules: T.nilable(T::Props::Decorator::Rules))
+          .returns(T.nilable(Integer))
+          .checked(:never)
+      end
+      private_class_method def self.maybe_store_recursively_valid_type(data, rules)
+        return nil if rules.nil?
+
+        type = T::Props::Private::SetterFactory.inline_recursively_valid_type(rules)
+        return nil if type.nil?
+
+        idx = data.size
+        data << type
+        idx
+      end
+
       T::Sig::WithoutRuntime.sig { returns(String).checked(:never) }
       private_class_method def self.delegating_source
         <<~RUBY
@@ -115,26 +140,36 @@ module T::Props
       end
 
       T::Sig::WithoutRuntime.sig do
-        params(prop: Symbol, apply_default: T::Props::Private::ApplyDefault, idx: Integer, rules: T.nilable(T::Props::Decorator::Rules))
+        params(prop: Symbol, apply_default: T::Props::Private::ApplyDefault, idx: Integer, rules: T.nilable(T::Props::Decorator::Rules), type_idx: T.nilable(Integer))
           .returns(String)
           .checked(:never)
       end
-      private_class_method def self.with_default_part(prop, apply_default, idx, rules)
-        present_branch = if rules && (type_name = T::Props::Private::SetterFactory.inline_type_name(rules))
-          # A passing `is_a?` lets us skip straight to the ivar write; the
-          # failure arm re-runs the exact bound_setter_proc call the
-          # non-inlined branch below always makes (covering nil/invalid
-          # values), so error class/message and the "still set the ivar even
-          # when the handler doesn't raise" behavior are unchanged.
+      private_class_method def self.with_default_part(prop, apply_default, idx, rules, type_idx)
+        # A passing type check lets us skip straight to the ivar write; the
+        # failure arm re-runs the exact bound_setter_proc call the non-inlined
+        # branch below always makes (covering nil/invalid values), so error
+        # class/message and the "still set the ivar even when the handler
+        # doesn't raise" behavior are unchanged. Simple types check with a bare
+        # `is_a?`; complex (non-Simple) types with the same
+        # `recursively_valid?` the setter's happy path runs, read off the frozen
+        # data array. A present key always counts toward `found` (both arms), so
+        # the increment is hoisted, matching the non-inlined branch.
+        inline_check =
+          if rules && (type_name = T::Props::Private::SetterFactory.inline_type_name(rules))
+            "val.is_a?(::#{type_name})"
+          elsif type_idx
+            "data[#{type_idx}].recursively_valid?(val)"
+          end
+
+        present_branch = if inline_check
           <<~RUBY
             val = hash[:#{prop}]
-            if val.is_a?(::#{type_name})
+            if #{inline_check}
               @#{prop} = val
-              found += 1
             else
               data[#{idx}].bound_setter_proc.call(self, val)
-              found += 1
             end
+            found += 1
           RUBY
         else
           <<~RUBY
@@ -216,8 +251,8 @@ module T::Props
         RUBY
       end
 
-      T::Sig::WithoutRuntime.sig { params(prop: Symbol, idx: Integer, rules: T.nilable(T::Props::Decorator::Rules)).returns(String).checked(:never) }
-      private_class_method def self.constructor_without_default_part(prop, idx, rules)
+      T::Sig::WithoutRuntime.sig { params(prop: Symbol, idx: Integer, rules: T.nilable(T::Props::Decorator::Rules), type_idx: T.nilable(Integer)).returns(String).checked(:never) }
+      private_class_method def self.constructor_without_default_part(prop, idx, rules, type_idx)
         if rules.nil?
           constructor_setter_call(prop, idx)
         elsif T::Props::Private::SetterFactory.nilable_write?(rules)
@@ -250,6 +285,26 @@ module T::Props
             if val.is_a?(::#{type_name})
               @#{prop} = val
               found += 1
+            else
+              #{constructor_setter_call(prop, idx)}
+            end
+          RUBY
+        elsif type_idx
+          # Complex (non-Simple) counterpart of the `is_a?` inline above:
+          # `recursively_valid?` is the same predicate the plain `non_nil_proc`
+          # setter runs on its happy path, read off the frozen data array. Unlike
+          # `is_a?` (which no missing-key nil satisfies, so `found` bumps
+          # unconditionally there), `recursively_valid?` can pass for a
+          # Ruby-falsy value (e.g. `false` for `T::Boolean`), so `found` uses the
+          # exact `val || hash.key?` expression `constructor_setter_call` would.
+          # The invalid arm re-runs that untouched call, so a genuinely missing
+          # required prop still raises the same `ArgumentError` and an invalid
+          # present value the same `TypeError`/`InvalidValueError`.
+          <<~RUBY
+            val = hash[:#{prop}]
+            if data[#{type_idx}].recursively_valid?(val)
+              @#{prop} = val
+              found += 1 if val || hash.key?(:#{prop})
             else
               #{constructor_setter_call(prop, idx)}
             end

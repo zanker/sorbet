@@ -95,6 +95,33 @@ module T::Props
         roundtripping_module_name(raw_type)
       end
 
+      # The unwrapped non-nil type object for `rules` when its setter is the
+      # plain `non_nil_proc` whose validate-free happy path is exactly
+      # `non_nil_type.recursively_valid?(val)` followed by an unconditional ivar
+      # write -- i.e. the same conditions `build_setter_proc` uses to pick
+      # `non_nil_proc` over `simple_non_nil_proc`/the nilable pair, restricted to
+      # the case with no custom `setter_validate`. Returns nil otherwise.
+      #
+      # Requires a non-`Simple` non-nil type (Simple shapes take the cheaper
+      # bare `is_a?` path via `inline_type_name`) and a non-nilable write shape
+      # (so `non_nil_proc`, not `nilable_proc`, is the setter -- meaning the
+      # happy path has no separate nil arm). InitializerGenerator stores the
+      # returned object in its per-class data array and inlines
+      # `recursively_valid?` against it, falling through to the untouched setter
+      # proc on the invalid arm, so error class/message, the
+      # `raise_pretty_error` path, and the set-after-soft-error behavior are
+      # unchanged.
+      sig { params(rules: T::Props::Decorator::Rules).returns(T.nilable(T::Types::Base)).checked(:never) }
+      def self.inline_recursively_valid_type(rules)
+        return nil unless rules[:setter_validate].nil?
+        return nil if nilable_write?(rules)
+
+        non_nil_type = T::Utils::Nilable.get_underlying_type_object(rules.fetch(:type_object))
+        return nil if non_nil_type.is_a?(T::Types::Simple)
+
+        non_nil_type
+      end
+
       # For the two Simple-type shapes that `build_setter_proc` would otherwise
       # handle with `simple_non_nil_proc`/`simple_nilable_proc`, install a
       # specialized `name=` method compiled from source (an ISEQ with an
