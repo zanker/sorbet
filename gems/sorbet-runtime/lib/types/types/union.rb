@@ -97,8 +97,12 @@ module T::Types
           index += 1
         end
       else
-        hybrid = @hybrid_member_modules
         members = @types
+        # Another thread can publish `@member_modules = false` from inside the
+        # lazy `types` builder before it assigns `@types`/`@hybrid_member_modules`,
+        # so re-force the builder rather than dereferencing a nil array.
+        members = types if members.nil?
+        hybrid = @hybrid_member_modules
         while index < members.length
           raw = hybrid[index]
           return true if raw ? obj.is_a?(raw) : members[index].recursively_valid?(obj)
@@ -123,8 +127,12 @@ module T::Types
           index += 1
         end
       else
-        hybrid = @hybrid_member_modules
         members = @types
+        # Another thread can publish `@member_modules = false` from inside the
+        # lazy `types` builder before it assigns `@types`/`@hybrid_member_modules`,
+        # so re-force the builder rather than dereferencing a nil array.
+        members = types if members.nil?
+        hybrid = @hybrid_member_modules
         while index < members.length
           raw = hybrid[index]
           return true if raw ? obj.is_a?(raw) : members[index].valid?(obj)
