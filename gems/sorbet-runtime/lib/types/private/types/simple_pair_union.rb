@@ -50,15 +50,16 @@ class T::Private::Types::SimplePairUnion < T::Types::Union
 
   # overrides Union
   def unwrap_nilable
-    cached = @unwrap_nilable
-    return cached if cached
-
+    # Derive the answer from the `@types` pair instead of caching it in a
+    # dedicated instance variable: a 4th ivar would push us past the 3-ivar /
+    # 40-byte budget noted above. `@types || types` reads the memo directly on
+    # the hot path, only paying the `types` builder on the first call.
     # `to_nilable` always builds `SimplePairUnion.new(self, NIL_TYPE)`, so the
     # nil member is `@raw_b` on the common path; check it first.
     if @raw_b.equal?(NilClass)
-      @unwrap_nilable = T::Types::Simple::Private::Pool.type_for_module(@raw_a)
+      (@types || types)[0]
     elsif @raw_a.equal?(NilClass)
-      @unwrap_nilable = T::Types::Simple::Private::Pool.type_for_module(@raw_b)
+      (@types || types)[1]
     end
   end
 end
