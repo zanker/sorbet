@@ -147,6 +147,22 @@ module T::Props
           # UNCHANGED arm: the fused `deserialize(serialize(old))` round-trip.
           roundtrip = roundtrip_transform(underlying, '__o')
 
+          # A leaf whose SERIALIZE can yield nil for a non-nil old value (only a
+          # custom type: checked_serialize may return nil, itself a valid scalar --
+          # see T::Configuration.scalar_types) cannot use the bare fused round-trip
+          # on the unchanged arm: deserializing that nil would silently skip the
+          # prop's nil-handling (required-nil error, default resurrection, or nil).
+          # For such a prop we emit the two-step round-trip with a runtime nil check
+          # on the serialized value and delegate to the faithful serialize/from_hash
+          # path when it is nil, so the exact error/default/hook is produced there.
+          serialize_may_be_nil = serialize_may_be_nil?(underlying)
+          serialize_expr =
+            if serialize_may_be_nil
+              T::Props::Private::SerdeTransform.generate(
+                underlying, T::Props::Private::SerdeTransform::Mode::SERIALIZE, '__o'
+              ) || '__o'
+            end
+
           value_var = "__wv#{idx}"
           idx += 1
           set_params << value_var
@@ -156,14 +172,22 @@ module T::Props
           # source string is built with one allocation, not several (definition-time
           # allocation is a prop_memory hard guard; the shared prefix is repeated in
           # each branch's literal, but only the taken branch allocates). The changed
-          # arm deserializes the supplied value; the unchanged arm does an identity
-          # round-trip (scalars copy the old value itself -- a fully-optional nil is
-          # preserved as-is, a required prop is provably non-nil per the guard) or the
-          # fused round-trip on the direct ivar read, nil-guarded only when the prop
-          # is fully-optional.
+          # arm deserializes the supplied value; the unchanged arm either does an
+          # identity round-trip (scalars copy the old value itself -- a fully-optional
+          # nil is preserved as-is, a required prop is provably non-nil per the
+          # guard), the fused round-trip on the direct ivar read (nil-guarded only
+          # when the prop is fully-optional), or -- when serialize can yield nil -- the
+          # nil-checked two-step round-trip that delegates on a nil serialized value.
           hk = hash_key.inspect
+          delegate = 'return with_existing_hash(changed_props, existing_hash: self.serialize)'
           compute_parts <<
-            if roundtrip.nil?
+            if serialize_may_be_nil && rules[:fully_optional]
+              "if changed.key?(#{hk})\n  val = changed[#{hk}]\n  #{value_var} = #{deserialize_expr}\nelse\n  __o = #{ivar_name}\n  if __o.nil?\n    #{value_var} = nil\n  else\n" \
+                "    val = #{serialize_expr}\n    #{delegate} if val.nil?\n    #{value_var} = #{deserialize_expr}\n  end\nend"
+            elsif serialize_may_be_nil
+              "if changed.key?(#{hk})\n  val = changed[#{hk}]\n  #{value_var} = #{deserialize_expr}\nelse\n  __o = #{ivar_name}\n" \
+                "  val = #{serialize_expr}\n  #{delegate} if val.nil?\n  #{value_var} = #{deserialize_expr}\nend"
+            elsif roundtrip.nil?
               "if changed.key?(#{hk})\n  val = changed[#{hk}]\n  #{value_var} = #{deserialize_expr}\nelse\n  #{value_var} = #{ivar_name}\nend"
             elsif rules[:fully_optional]
               "if changed.key?(#{hk})\n  val = changed[#{hk}]\n  #{value_var} = #{deserialize_expr}\nelse\n  __o = #{ivar_name}\n  #{value_var} = __o.nil? ? nil : (#{roundtrip})\nend"
@@ -205,11 +229,11 @@ module T::Props
             strict = true
             begin
               #{compute_parts.join("\n")}
+              __new = self.class.allocate
+              __new.send(:__t_props_generated_with_apply, #{joined_params})
             rescue StandardError
               return with_existing_hash(changed_props, existing_hash: self.serialize)
             end
-            __new = self.class.allocate
-            __new.send(:__t_props_generated_with_apply, #{joined_params})
             __new
           end
         RUBY
@@ -308,6 +332,35 @@ module T::Props
           T::Props::Private::SerdeTransform.generate(
             type, T::Props::Private::SerdeTransform::Mode::DESERIALIZE, varname
           ).nil?
+      end
+
+      # Whether the TOP-LEVEL SERIALIZE transform for `type` can evaluate to nil
+      # for a non-nil input. Only a custom type can: SerdeTransform emits
+      # `T::Props::CustomType.checked_serialize`, which may return nil (a valid
+      # scalar). Every other leaf is non-nil-preserving -- containers build a
+      # fresh collection (`dup`/`map`/`transform_*`/`Set.new`), a subdoc emits
+      # `serialize(strict)` (a Hash), deep_clone/Float/plain scalars return the
+      # value or a clone -- and a nested custom type inside a container round-trips
+      # its nil element identically on both paths (no top-level nil-handling
+      # applies), so only the leaf case matters here. Conservative on the exotic
+      # shapes (an intersection with a custom-type member): reporting true there
+      # only adds a runtime nil check that never fires, never a wrong result.
+      def self.serialize_may_be_nil?(type)
+        case type
+        when T::Types::TypedArray, T::Types::TypedSet, T::Types::TypedHash
+          false
+        when T::Types::Simple
+          type.raw_type.singleton_class < T::Props::CustomType || false
+        when T::Types::Union
+          non_nil_type = T::Utils.unwrap_nilable(type)
+          non_nil_type ? serialize_may_be_nil?(non_nil_type) : false
+        when T::Types::Enum
+          serialize_may_be_nil?(T::Utils.lift_enum(type))
+        when T::Types::Intersection
+          type.types.any? { |t| serialize_may_be_nil?(t) }
+        else
+          false
+        end
       end
     end
   end
