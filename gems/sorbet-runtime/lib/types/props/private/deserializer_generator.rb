@@ -81,12 +81,14 @@ module T::Props
             raise_on_nil_write: !!rules[:raise_on_nil_write],
           )
 
-          # The `.freeze` on the `hash.key?` argument matters: when this source
-          # is eval'd lazily (without a frozen-string-literal prefix, unlike
-          # `eagerly_define_lazy_methods!`), a bare literal here would allocate
-          # a new String on every call for each nil/missing prop. `"str".freeze`
-          # compiles to a no-allocation VM instruction (opt_str_freeze). The
-          # `hash[...]` read doesn't need it because of opt_aref_with.
+          # This source is compiled under a central `# frozen_string_literal:
+          # true` prefix (see HasLazilySpecializedMethods.compiled_module_for),
+          # so the `hash[...]` and `hash.key?` string literals are frozen,
+          # shared, and allocation-free. That matters under Prism, where a bare
+          # (chilled) literal would otherwise allocate a fresh String on every
+          # read -- the old `opt_aref_with` zero-allocation guarantee no longer
+          # holds. The explicit `.freeze` below is now redundant but harmless (a
+          # no-op on an already-frozen literal).
           <<~RUBY
             val = hash[#{hash_key.inspect}]
             #{ivar_name} = if val.nil?
@@ -147,10 +149,18 @@ module T::Props
           when ApplyPrimitiveDefault
             literal = default.default
             case literal
+            when String
+              # This source is compiled under a central frozen_string_literal
+              # prefix, so a bare literal would be one shared frozen String
+              # aliased across every deserialized instance. `.dup` restores the
+              # per-instance fresh, mutable default that deserialization has
+              # always returned (gated by the "with defaulted string props"
+              # specs in test/types/props/serializable.rb).
+              "#{literal.inspect}.dup"
             # `Float` is intentionally left out here because `.inspect` does not produce the correct code
             # representation for non-finite values like `Float::INFINITY` and `Float::NAN` and it's not totally
             # clear that it won't cause issues with floating point precision.
-            when String, Integer, Symbol, TrueClass, FalseClass, NilClass
+            when Integer, Symbol, TrueClass, FalseClass, NilClass
               literal.inspect
             else
               "self.class.decorator.props_with_defaults.fetch(#{prop.inspect}).default"

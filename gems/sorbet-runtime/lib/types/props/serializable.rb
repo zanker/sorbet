@@ -287,7 +287,11 @@ module T::Props::Serializable::DecoratorMethods
     end
     return unless line_num
 
-    source_lines = self.send(generate_source_method).split("\n")
+    # The compiled method carries a leading frozen_string_literal prefix line
+    # (added in HasLazilySpecializedMethods.compiled_module_for), so backtrace
+    # line numbers are offset by it; prepend the same prefix here to keep
+    # `line_num` aligned with the regenerated source.
+    source_lines = "#{T::Props::HasLazilySpecializedMethods::FROZEN_STRING_LITERAL_PREFIX}#{self.send(generate_source_method)}".split("\n")
     previous_blank = source_lines[0...line_num].rindex(&:empty?) || 0
     next_blank = line_num + (source_lines[line_num..-1]&.find_index(&:empty?) || 0)
     context = "  #{source_lines[(previous_blank + 1)...next_blank].join("\n  ")}"

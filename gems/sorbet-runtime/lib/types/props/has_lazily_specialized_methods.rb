@@ -55,8 +55,19 @@ module T::Props
     @module_cache = T.let({}, T::Hash[String, Module])
     @module_cache_mutex = T.let(Mutex.new, Mutex)
 
+    # Prepended to every compiled source so that generated string literals (e.g.
+    # the `hash["key"]` reads in the deserializer) are frozen and shared instead
+    # of allocating a per-call chilled String under Prism. Generators must not
+    # emit code that depends on a literal being unfrozen or freshly allocated;
+    # where per-call freshness is required (defaulted String props) they emit an
+    # explicit `.dup`.
+    FROZEN_STRING_LITERAL_PREFIX = "# frozen_string_literal: true\n"
+
     sig { params(source: String).returns(Module).checked(:never) }
     def self.compiled_module_for(source)
+      # Applied before the cache lookup so the eager and lazy paths compile
+      # byte-identical source and share cache keys.
+      source = "#{FROZEN_STRING_LITERAL_PREFIX}#{source}"
       @module_cache_mutex.synchronize do
         @module_cache[source] ||= Module.new.tap do |m|
           T::Configuration.without_ruby_warnings do
@@ -207,9 +218,9 @@ module T::Props
       def eagerly_define_lazy_methods!
         return if lazily_defined_methods.empty?
 
-        # rubocop:disable Style/StringConcatenation
-        source = "# frozen_string_literal: true\n" + lazily_defined_methods.values.map(&:call).map(&:to_s).join("\n\n")
-        # rubocop:enable Style/StringConcatenation
+        # The frozen_string_literal prefix is applied centrally in
+        # compiled_module_for, so both paths flow the same prefixed source.
+        source = lazily_defined_methods.values.map(&:call).map(&:to_s).join("\n\n")
 
         cls = decorated_class
         mod = HasLazilySpecializedMethods.compiled_module_for(source)
