@@ -195,7 +195,9 @@ class T::Enum
 
   T::Sig::WithoutRuntime.sig { returns(String) }
   def inspect
-    @inspect_str || "#<#{self.class.name}::#{@const_name || '__UNINITIALIZED__'}>"
+    # dup so callers get a fresh, mutable String each call (matching Object#inspect
+    # convention); @inspect_str is a frozen precomputed cache, never handed out directly.
+    @inspect_str&.dup || "#<#{self.class.name}::#{@const_name || '__UNINITIALIZED__'}>"
   end
 
   T::Sig::WithoutRuntime.sig { params(other: BasicObject).returns(T.nilable(Integer)) }
