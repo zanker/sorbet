@@ -13,19 +13,58 @@ module T::Props::WeakConstructor
   # checked(:never) - O(runtime object construction)
   sig { params(hash: T::Hash[Symbol, T.untyped]).void.checked(:never) }
   def initialize(hash=EMPTY_HASH)
-    decorator = self.class.decorator
-
-    hash_keys_matching_props = decorator.construct_props_with_defaults(self, hash) +
-      decorator.construct_props_without_defaults(self, hash)
+    hash_keys_matching_props = __t_props_generated_initialize(hash)
 
     if hash_keys_matching_props < hash.size
+      decorator = self.class.decorator
       raise ArgumentError.new("#{self.class}: Unrecognized properties: #{(hash.keys - decorator.props.keys).join(', ')}")
     end
+  end
+
+  private def __t_props_generated_initialize(hash)
+    # No-op; will be overridden if there are any props.
+    #
+    # To see the definition for class `Foo`, run `Foo.decorator.send(:generate_initialize_source)`
+    0
   end
 end
 
 module T::Props::WeakConstructor::DecoratorMethods
+  include T::Props::HasLazilySpecializedMethods::DecoratorMethods
   extend T::Sig
+
+  def add_prop_definition(prop, rules)
+    res = super
+    enqueue_lazy_method_definition!(:__t_props_generated_initialize) { generate_initialize_source }
+    res
+  end
+
+  private def generate_initialize_source
+    with_owner = method(:construct_props_with_defaults).owner
+    without_owner = method(:construct_props_without_defaults).owner
+
+    # Only the two stock DecoratorMethods modules have source we can replicate;
+    # anything else (a plugin override of either method) forces a delegating
+    # body that dispatches through the overridden methods exactly as before.
+    stock = with_owner == T::Props::WeakConstructor::DecoratorMethods
+    semantics =
+      if without_owner == T::Props::Constructor::DecoratorMethods
+        T::Props::Private::InitializerGenerator::CONSTRUCTOR
+      elsif without_owner == T::Props::WeakConstructor::DecoratorMethods
+        T::Props::Private::InitializerGenerator::WEAK_CONSTRUCTOR
+      else
+        stock = false
+        T::Props::Private::InitializerGenerator::WEAK_CONSTRUCTOR
+      end
+
+    T::Props::Private::InitializerGenerator.generate(
+      decorated_class,
+      props_with_defaults || {},
+      props_without_defaults || {},
+      semantics,
+      stock,
+    )
+  end
 
   # Set values for all props that have no defaults. Ignore any not present.
   #
