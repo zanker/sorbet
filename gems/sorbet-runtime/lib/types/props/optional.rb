@@ -69,6 +69,43 @@ module T::Props::Optional::DecoratorMethods
     super
   end
 
+  # Bulk-import counterpart of #add_prop_definition (see
+  # T::Props::Decorator#import_inherited_props). Copies the parent's default
+  # bookkeeping wholesale. Every ApplyDefault except ApplyDefaultFactory is
+  # class-independent, so those objects (and their non-factory rules Hashes) are
+  # shared with the parent by reference; ApplyDefaultFactory captures the class,
+  # so each factory prop gets a fresh ApplyDefault built against this class and a
+  # correspondingly rebuilt frozen rules Hash swapped into @props.
+  def import_inherited_props(parent_props, parent_decorator)
+    super
+
+    parent_with_defaults = parent_decorator.props_with_defaults
+    if parent_with_defaults
+      child_with_defaults = parent_with_defaults.dup
+      factory_overrides = nil
+      parent_with_defaults.each do |name, apply_default|
+        next unless apply_default.is_a?(T::Props::Private::ApplyDefaultFactory)
+
+        new_rules = parent_props.fetch(name).dup
+        new_default = T::Props::Private::ApplyDefault.for(decorated_class, new_rules)
+        new_rules[DEFAULT_SETTER_RULE_KEY] = new_default
+        new_rules.freeze
+        child_with_defaults[name] = new_default
+        (factory_overrides ||= {})[name] = new_rules
+      end
+      @props_with_defaults = child_with_defaults
+
+      if factory_overrides
+        new_props = parent_props.dup
+        factory_overrides.each { |name, rules| new_props[name] = rules }
+        @props = new_props.freeze
+      end
+    end
+
+    parent_without_defaults = parent_decorator.props_without_defaults
+    @props_without_defaults = parent_without_defaults.dup if parent_without_defaults
+  end
+
   def prop_validate_definition!(name, cls, rules, type)
     result = super
 

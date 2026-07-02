@@ -717,6 +717,27 @@ class T::Props::Decorator
     # to reach this line before its override take effect, turning it into a no-op.
     child_decorator = child.decorator
 
+    # Fast path: bulk-import the parent's already-built prop tables in one shot
+    # rather than replaying the full per-prop add_prop_definition chain for every
+    # inherited prop. Gated so it is a byte-identical shortcut, never a behavior
+    # change:
+    #   * child has no props of its own yet, so we can adopt the parent's frozen
+    #     tables wholesale instead of merging into an existing set;
+    #   * child uses the same decorator class as the parent, which (since the
+    #     child's plugins were just concat'd from the parent above, so both
+    #     decorators extend the same modules in the same order) makes their whole
+    #     method resolution identical -- in particular prop_get/prop_set owners
+    #     match, so the getter/setter clobber loop below would be a no-op;
+    #   * every module in the parent's add_prop_definition super-chain is stock,
+    #     so no plugin has injected per-prop bookkeeping that the bulk copy would
+    #     skip. Any override falls through to the per-prop loop unchanged.
+    if child_decorator.props.empty? &&
+       child_decorator.class.equal?(self.class) &&
+       stock_add_prop_pipeline?
+      child_decorator.import_inherited_props(parent_props, self)
+      return
+    end
+
     # Computed once for all props: the owner comparison cannot change inside
     # the loop below (it only defines prop accessors on child), and each
     # Object#method call allocates a fresh Method.
@@ -749,6 +770,53 @@ class T::Props::Decorator
         end
       end
     end
+  end
+
+  # The stock modules that may appear in the add_prop_definition super-chain.
+  # Built lazily (these modules are defined in files loaded after this one) and
+  # memoized; the content is deterministic, so a benign concurrent rebuild is
+  # harmless.
+  sig { returns(T::Array[Module]).checked(:never) }
+  def self.stock_add_prop_owners
+    @stock_add_prop_owners ||= [
+      T::Props::Decorator,
+      T::Props::Optional::DecoratorMethods,
+      T::Props::WeakConstructor::DecoratorMethods,
+      T::Props::Serializable::DecoratorMethods,
+    ]
+  end
+
+  # True iff every module in this decorator's add_prop_definition super-chain is
+  # one of the stock implementations -- i.e. no plugin has overridden it with
+  # per-prop bookkeeping that the bulk-import path would silently skip. Walks the
+  # chain (rather than checking only the entry owner) so a plugin spliced in
+  # below the stock entry point is still caught.
+  sig { returns(T::Boolean).checked(:never) }
+  private def stock_add_prop_pipeline?
+    owners = T::Props::Decorator.stock_add_prop_owners
+    m = T.let(method(:add_prop_definition), T.nilable(Method))
+    while m
+      return false unless owners.include?(m.owner)
+      m = m.super_method
+    end
+    true
+  end
+
+  # Bulk-import an ancestor's prop tables onto this (freshly created, prop-less)
+  # decorator without replaying the per-prop add_prop_definition chain. Only
+  # reached through the gated fast path in `model_inherited`, which guarantees
+  # the whole add_prop_definition super-chain is stock; each stock DecoratorMethods
+  # module super-chains its own table copies onto this method exactly as it hooks
+  # add_prop_definition, so the resulting decorator is indistinguishable from one
+  # built prop-by-prop -- except that non-factory rules Hashes (whose contents
+  # were already shared by reference) are now the very same frozen objects as the
+  # parent's, which is safe because rules are never mutated in place (adds
+  # replace @props wholesale).
+  #
+  # Internal: not part of the public prop API.
+  sig { params(parent_props: T::Hash[Symbol, Rules], parent_decorator: T::Props::Decorator).void.checked(:never) }
+  def import_inherited_props(parent_props, parent_decorator)
+    @props = parent_props
   end
 
   sig(:final) do

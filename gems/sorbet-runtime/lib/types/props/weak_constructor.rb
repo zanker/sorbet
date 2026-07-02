@@ -51,6 +51,15 @@ module T::Props::WeakConstructor::DecoratorMethods
     res
   end
 
+  # Bulk-import counterpart of #add_prop_definition (see
+  # T::Props::Decorator#import_inherited_props). The generated initializer is a
+  # pure function of the (now-imported) prop shape, so enqueuing the placeholder
+  # once reproduces exactly what the per-prop path leaves behind.
+  def import_inherited_props(parent_props, parent_decorator)
+    super
+    enqueue_lazy_method_definition!(:__t_props_generated_initialize, :generate_initialize_source, fallback: INTERPRETED_INITIALIZE_FALLBACK)
+  end
+
   private def generate_initialize_source
     with_owner = method(:construct_props_with_defaults).owner
     without_owner = method(:construct_props_without_defaults).owner

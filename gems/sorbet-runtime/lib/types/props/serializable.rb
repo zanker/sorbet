@@ -237,6 +237,25 @@ module T::Props::Serializable::DecoratorMethods
     res
   end
 
+  # Bulk-import counterpart of #add_prop_definition (see
+  # T::Props::Decorator#import_inherited_props). Copies the serialized-form index
+  # wholesale (keys/values are all immutable Strings/Symbols) and enqueues the
+  # serialize/deserialize placeholders once; both generated methods are pure
+  # functions of the imported prop shape, so this leaves the class in exactly the
+  # state the per-prop path would.
+  def import_inherited_props(parent_props, parent_decorator)
+    super
+    prop_by_serialized_forms.merge!(parent_decorator.prop_by_serialized_forms)
+    if T::Configuration.use_vm_prop_serde?
+      enqueue_lazy_vm_method_definition!(:__t_props_generated_serialize, :generate_serialize2)
+      enqueue_lazy_vm_method_definition!(:__t_props_generated_deserialize, :generate_deserialize2)
+    else
+      enqueue_lazy_method_definition!(:__t_props_generated_serialize, :generate_serialize_source)
+      enqueue_lazy_method_definition!(:__t_props_generated_deserialize, :generate_deserialize_source)
+    end
+    maybe_specialize_from_hash
+  end
+
   # T::Props::Serializable::ClassMethods#from_hash/#from_hash! are a fast path that
   # allocates + deserializes directly instead of hopping through the decorator. That
   # is only correct when the decorator hasn't overridden #from_hash (via a plugin's
