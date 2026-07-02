@@ -59,6 +59,19 @@ module T::Props
 
     sig(:final) { params(val: T.untyped).returns(T::Boolean).checked(:never) }
     def self.scalar_type?(val)
+      klass = val.class
+
+      # Fast path for the (overwhelmingly common) default config: probe a
+      # compare_by_identity Hash keyed by the classes themselves, skipping
+      # both the `klass.name` call and the String hash/compare below.
+      if (identity_types = T::Configuration.scalar_types_by_identity)
+        until klass.nil?
+          return true if identity_types[klass]
+          klass = klass.superclass
+        end
+        return false
+      end
+
       # We don't need to check for val's included modules in
       # T::Configuration.scalar_types, because T::Configuration.scalar_types
       # are all classes.
@@ -68,7 +81,6 @@ module T::Props
       # Anonymous classes yield nil, and `include?(nil)` is false (an
       # anonymous class can never be a registered scalar type).
       scalar_types = T::Configuration.scalar_types
-      klass = val.class
       until klass.nil?
         return true if scalar_types.include?(klass.name)
         klass = klass.superclass

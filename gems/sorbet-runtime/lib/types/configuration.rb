@@ -441,6 +441,29 @@ module T::Configuration
     @scalar_types || @default_scalar_types
   end
 
+  # Identity-keyed mirror of `@default_scalar_types`, used by
+  # T::Props::CustomType.scalar_type? to skip `Class#name` and String hashing
+  # on its hot path. Returns nil if `scalar_types=` has customized the list,
+  # so callers must fall back to the name-keyed `scalar_types` walk.
+  #
+  # Built lazily (rather than as a top-level constant) because this file is
+  # required before `T::Enum` is defined; by the time any caller can reach
+  # `scalar_type?`, the full gem is loaded and `T::Enum` exists.
+  def self.scalar_types_by_identity
+    return nil if @scalar_types
+    @scalar_types_by_identity ||= {
+      NilClass => true,
+      TrueClass => true,
+      FalseClass => true,
+      Integer => true,
+      Float => true,
+      String => true,
+      Symbol => true,
+      Time => true,
+      T::Enum => true,
+    }.compare_by_identity.freeze
+  end
+
   # Guard against overrides of `name` or `to_s`
   MODULE_NAME = Module.instance_method(:name)
   private_constant :MODULE_NAME
