@@ -11,7 +11,21 @@ module T::Types
     end
 
     def types
-      @types ||= @inner_types.map { |type| T::Utils.coerce(type) }
+      @types ||= begin
+        inner = @inner_types.map { |type| T::Utils.coerce(type) }
+        # When every element is a plain Simple (whose valid?/recursively_valid?
+        # are both exactly `obj.is_a?(raw_type)`), precompute the elements' raw
+        # modules so valid?/recursively_valid? can skip per-element dispatch.
+        # instance_of? (not is_a?) so that any Simple subclass overriding
+        # valid? would be excluded. Same all-or-nothing snapshot approach as
+        # T::Types::Union and T::Types::FixedHash.
+        element_raws = []
+        all_simple = inner.all? do |type|
+          type.instance_of?(T::Types::Simple) && element_raws << type.raw_type
+        end
+        @raw_types = all_simple ? element_raws.freeze : false
+        inner
+      end
     end
 
     def build_type
@@ -28,36 +42,44 @@ module T::Types
     def recursively_valid?(obj)
       element_types = types
       length = element_types.length
-      if obj.is_a?(Array) && obj.length == length
-        index = 0
+      return false unless obj.is_a?(Array) && obj.length == length
+      index = 0
+      if (raw_types = @raw_types)
+        while index < length
+          return false unless obj[index].is_a?(raw_types[index])
+          index += 1
+        end
+      else
         while index < length
           if !element_types.fetch(index).recursively_valid?(obj[index])
             return false
           end
           index += 1
         end
-        true
-      else
-        false
       end
+      true
     end
 
     # overrides Base
     def valid?(obj)
       element_types = types
       length = element_types.length
-      if obj.is_a?(Array) && obj.length == length
-        index = 0
+      return false unless obj.is_a?(Array) && obj.length == length
+      index = 0
+      if (raw_types = @raw_types)
+        while index < length
+          return false unless obj[index].is_a?(raw_types[index])
+          index += 1
+        end
+      else
         while index < length
           if !element_types.fetch(index).valid?(obj[index])
             return false
           end
           index += 1
         end
-        true
-      else
-        false
       end
+      true
     end
 
     # overrides Base
