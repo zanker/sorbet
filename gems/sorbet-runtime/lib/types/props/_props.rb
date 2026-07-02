@@ -20,6 +20,14 @@ module T::Props
     extend T::Sig
     extend T::Helpers
 
+    # The only runtime check the `prop`/`const` sigs perform is `name: Symbol` (`cls`/`rules` are
+    # `T.untyped`). Their sigs are `checked(:never)` so the per-definition call does not route through
+    # a CallValidation wrapper; the hand-rolled guard in `prop`/`const` reproduces that one check.
+    # Hoisted so both the `error_message_for_obj` text and the `type` reported to the handler come
+    # from the identical coerced-`Symbol` type object the wrapper used.
+    PROP_NAME_TYPE = T::Utils.coerce(Symbol)
+    private_constant :PROP_NAME_TYPE
+
     def props
       decorator.props
     end
@@ -109,10 +117,25 @@ module T::Props
     #   form.
     #
     # @return [void]
-    sig { params(name: Symbol, cls: T.untyped, rules: T.untyped).void }
+    sig { params(name: Symbol, cls: T.untyped, rules: T.untyped).void.checked(:never) }
     def prop(name, cls, **rules)
+      # Reproduces the `name: Symbol` check the (now-unchecked) sig used to perform: same message,
+      # kind, name, type, value, and `T::Configuration.call_validation_error_handler` routing.
+      unless name.is_a?(Symbol)
+        T::Private::Methods::CallValidation.report_error(
+          T::Private::Methods.signature_for_method(method(__method__)),
+          PROP_NAME_TYPE.error_message_for_obj(name),
+          'Parameter',
+          :name,
+          PROP_NAME_TYPE,
+          name,
+          caller_offset: -1,
+        )
+      end
       cls = T::Utils.coerce(cls) if !cls.is_a?(Module)
       decorator.prop_defined(name, cls, rules)
+      # Match the `.void` wrapper's return sentinel byte-for-byte.
+      T::Private::Types::Void::VOID
     end
 
     # Validates the value of the specified prop. This method allows the caller to
@@ -132,15 +155,37 @@ module T::Props
     end
 
     # Shorthand helper to define a `prop` with `immutable => true`
-    sig { params(name: Symbol, cls: T.untyped, rules: T.untyped).void }
+    sig { params(name: Symbol, cls: T.untyped, rules: T.untyped).void.checked(:never) }
     def const(name, cls, **rules)
+      # The name check must precede the immutable-argument check: the old sig wrapper raised the name
+      # TypeError before `const`'s body ran, so a bad name wins over the `ArgumentError` below.
+      unless name.is_a?(Symbol)
+        T::Private::Methods::CallValidation.report_error(
+          T::Private::Methods.signature_for_method(method(__method__)),
+          PROP_NAME_TYPE.error_message_for_obj(name),
+          'Parameter',
+          :name,
+          PROP_NAME_TYPE,
+          name,
+          caller_offset: -1,
+        )
+      end
       if rules.key?(:immutable)
         Kernel.raise ArgumentError.new("Cannot pass 'immutable' argument when using 'const' keyword to define a prop")
       end
 
       rules[:immutable] = true
       self.prop(name, cls, **rules)
+      # Match the `.void` wrapper's return sentinel byte-for-byte.
+      T::Private::Types::Void::VOID
     end
+
+    # Run the (unchecked) sig blocks now so `prop`/`const` are installed as their plain bodies rather
+    # than the lazy first-call shim. Without this, the very first process-wide call would reach the
+    # body through an extra shim frame, shifting the `caller_offset: -1` above by one; unwrapping here
+    # keeps the reported Caller location identical on every call, including the first.
+    T::Private::Methods.run_sig_block_for_method(instance_method(:prop))
+    T::Private::Methods.run_sig_block_for_method(instance_method(:const))
 
     def included(child)
       decorator.model_inherited(child)
