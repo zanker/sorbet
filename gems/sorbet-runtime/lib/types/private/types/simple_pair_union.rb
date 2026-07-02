@@ -22,6 +22,21 @@ class T::Private::Types::SimplePairUnion < T::Types::Union
     @raw_b = raw_b
   end
 
+  # Mirrors the generic Union walk (t1.types.all? { |m| m.subtype_of?(t2) })
+  # for the common case where every member is Simple, without rebuilding the
+  # member Simple instances or re-entering subtype_of? per member.
+  def subtype_of_simple?(t2)
+    raw = t2.raw_type
+    !!((@raw_a <= raw) && (@raw_b <= raw))
+  end
+
+  # Mirrors the generic Union walk (t2.types.any? { |m| t1.subtype_of?(m) })
+  # for the common case where every member is Simple.
+  def supertype_of_simple?(t1)
+    raw = t1.raw_type
+    !!((raw <= @raw_a) || (raw <= @raw_b))
+  end
+
   # @override Union
   def recursively_valid?(obj)
     obj.is_a?(@raw_a) || obj.is_a?(@raw_b)
