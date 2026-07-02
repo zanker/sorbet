@@ -80,7 +80,16 @@ module T::Props
     module DecoratorMethods
       extend T::Sig
 
-      sig { returns(T::Hash[Symbol, Symbol]).checked(:never) }
+      # Maps a lazily-defined method name to its generator. A generator is
+      # normally a Symbol naming a private generator method (e.g.
+      # :generate_serialize_source), invoked with `send` -- the zero-allocation
+      # internal convention. For backward compatibility with external
+      # DecoratorMethods extensions written against the pre-Symbol calling
+      # convention, a generator may instead be a block (Proc), invoked with
+      # `call`. Both resolve against this decorator instance, so overrides are
+      # honored identically; every evaluation site therefore dispatches with
+      # `generator.is_a?(Symbol) ? send(generator) : generator.call`.
+      sig { returns(T::Hash[Symbol, T.untyped]).checked(:never) }
       private def lazily_defined_methods
         @lazily_defined_methods ||= {}
       end
@@ -94,7 +103,8 @@ module T::Props
         @lazily_defined_method_fallbacks ||= {}
       end
 
-      sig { returns(T::Hash[Symbol, Symbol]).checked(:never) }
+      # See lazily_defined_methods for the Symbol-or-block generator convention.
+      sig { returns(T::Hash[Symbol, T.untyped]).checked(:never) }
       private def lazily_defined_vm_methods
         @lazily_defined_vm_methods ||= {}
       end
@@ -124,7 +134,7 @@ module T::Props
         # placeholder's retry dispatch will reach it directly.
         return if generator.nil?
 
-        source = send(generator).to_s
+        source = (generator.is_a?(Symbol) ? send(generator) : generator.call).to_s
 
         cls = decorated_class
         mod = HasLazilySpecializedMethods.compiled_module_for(source)
@@ -148,7 +158,7 @@ module T::Props
         # See eval_lazily_defined_method!.
         return if generator.nil?
 
-        send(generator)
+        generator.is_a?(Symbol) ? send(generator) : generator.call
 
         cls = decorated_class
         cls.send(:private, name)
@@ -163,14 +173,18 @@ module T::Props
       # hash + validation objects per prop on every (re)definition -- notably
       # once per inherited prop when subclassing.
       #
-      # `generator` is a Symbol (not a block) naming a private generator
-      # method (e.g. :generate_serialize_source) that's invoked with `send`
-      # when the lazy method is finally evaluated. Every call site passes the
-      # same literal generator name for a given `name`, so this carries the
-      # same information as the old per-call block literal with no Proc
-      # allocation.
-      sig { params(name: Symbol, generator: Symbol, fallback: T.untyped).void.checked(:never) }
-      private def enqueue_lazy_method_definition!(name, generator, fallback: nil)
+      # `generator` is normally a Symbol (not a block) naming a private
+      # generator method (e.g. :generate_serialize_source) that's invoked with
+      # `send` when the lazy method is finally evaluated. Every internal call
+      # site passes the same literal generator name for a given `name`, so this
+      # carries the same information as the old per-call block literal with no
+      # Proc allocation. For backward compatibility with external
+      # DecoratorMethods extensions written against the pre-Symbol calling
+      # convention, a trailing block is still accepted and stored in place of
+      # the Symbol; see lazily_defined_methods for how each is dispatched.
+      sig { params(name: Symbol, generator: T.nilable(Symbol), fallback: T.untyped, blk: T.untyped).void.checked(:never) }
+      private def enqueue_lazy_method_definition!(name, generator=nil, fallback: nil, &blk)
+        generator ||= blk
         methods = lazily_defined_methods
         lazily_defined_method_fallbacks[name] = fallback if fallback
         if methods.key?(name)
@@ -204,8 +218,10 @@ module T::Props
         cls.send(:private, name)
       end
 
-      sig { params(name: Symbol, generator: Symbol).void }
-      private def enqueue_lazy_vm_method_definition!(name, generator)
+      # See enqueue_lazy_method_definition! for the Symbol-or-block convention.
+      sig { params(name: Symbol, generator: T.nilable(Symbol), blk: T.untyped).void }
+      private def enqueue_lazy_vm_method_definition!(name, generator=nil, &blk)
+        generator ||= blk
         methods = lazily_defined_vm_methods
         if methods.key?(name)
           # See enqueue_lazy_method_definition!.
@@ -232,7 +248,7 @@ module T::Props
 
         # The frozen_string_literal prefix is applied centrally in
         # compiled_module_for, so both paths flow the same prefixed source.
-        source = lazily_defined_methods.values.map { |generator| send(generator).to_s }.join("\n\n")
+        source = lazily_defined_methods.values.map { |generator| (generator.is_a?(Symbol) ? send(generator) : generator.call).to_s }.join("\n\n")
 
         cls = decorated_class
         mod = HasLazilySpecializedMethods.compiled_module_for(source)
@@ -247,7 +263,7 @@ module T::Props
       def eagerly_define_lazy_vm_methods!
         return if lazily_defined_vm_methods.empty?
 
-        lazily_defined_vm_methods.values.each { |generator| send(generator) }
+        lazily_defined_vm_methods.values.each { |generator| generator.is_a?(Symbol) ? send(generator) : generator.call }
 
         cls = decorated_class
         lazily_defined_vm_methods.each_key { |name| cls.send(:private, name) }
