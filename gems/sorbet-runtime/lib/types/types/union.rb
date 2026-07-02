@@ -32,7 +32,16 @@ module T::Types
           type.is_a?(T::Types::Simple) && type.instance_of?(T::Types::Simple) &&
             member_modules << type.raw_type
         end
-        @member_modules = all_simple ? member_modules.freeze : false
+        if all_simple
+          @member_modules = member_modules.freeze
+        else
+          @member_modules = false
+          # Mixed union: precompute a raw module per Simple slot (nil for
+          # non-Simple slots) so valid?/recursively_valid? can dispatch
+          # straight to `obj.is_a?` for the Simple members instead of going
+          # through their `valid?`/`recursively_valid?` frame.
+          @hybrid_member_modules = flattened.map { |t| t.instance_of?(T::Types::Simple) ? t.raw_type : nil }.freeze
+        end
         flattened
       end
     end
@@ -88,9 +97,11 @@ module T::Types
           index += 1
         end
       else
-        members = types
+        hybrid = @hybrid_member_modules
+        members = @types
         while index < members.length
-          return true if members.fetch(index).recursively_valid?(obj)
+          raw = hybrid[index]
+          return true if raw ? obj.is_a?(raw) : members[index].recursively_valid?(obj)
           index += 1
         end
       end
@@ -112,9 +123,11 @@ module T::Types
           index += 1
         end
       else
-        members = types
+        hybrid = @hybrid_member_modules
+        members = @types
         while index < members.length
-          return true if members.fetch(index).valid?(obj)
+          raw = hybrid[index]
+          return true if raw ? obj.is_a?(raw) : members[index].valid?(obj)
           index += 1
         end
       end
