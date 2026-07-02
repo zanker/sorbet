@@ -207,6 +207,12 @@ module T::Props
           )
           assert_equal(:fetch, inner_method)
           assert_equal(:sym, inner_arg.type)
+        elsif method == :dup
+          # "%<literal>s".dup -- a defaulted String prop's per-instance fresh
+          # default (DeserializerGenerator emits `.dup` because the compiled
+          # source is frozen_string_literal), side-effect-free on a string literal
+          assert_equal(:str, receiver.type)
+          assert_equal(nil, arg)
         else
           raise ValidationError.new("Unexpected receiver in nil handler: #{node.inspect}")
         end
