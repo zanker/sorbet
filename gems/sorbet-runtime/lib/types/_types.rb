@@ -44,12 +44,23 @@ module T
     case type
     when ::Module
       t = T::Types::Simple::Private::Pool.type_for_module(type)
-      return t.to_nilable if t.is_a?(T::Types::Simple)
-      T::Types::Union::Private::Pool.union_of_types(t, T::Utils::Nilable::NIL_TYPE)
+      unless t.is_a?(T::Types::Simple)
+        return T::Types::Union::Private::Pool.union_of_types(t, T::Utils::Nilable::NIL_TYPE)
+      end
     when T::Types::Simple
-      type.to_nilable
+      t = type
     else
-      T::Types::Union::Private::Pool.union_of_types(T::Utils.coerce(type), T::Utils::Nilable::NIL_TYPE)
+      return T::Types::Union::Private::Pool.union_of_types(T::Utils.coerce(type), T::Utils::Nilable::NIL_TYPE)
+    end
+
+    begin
+      t.to_nilable
+    rescue T::Private::Types::SimplePairUnion::DuplicateType
+      # `to_nilable` builds `SimplePairUnion.new(t, NIL_TYPE)`, which rejects a
+      # type unioned with itself. That happens when `t`'s raw type is NilClass
+      # (e.g. a dynamically-derived `T.nilable(NilClass)`); mirror the
+      # `union_of_types` slow-path rescue and return the plain type.
+      t
     end
   end
 
