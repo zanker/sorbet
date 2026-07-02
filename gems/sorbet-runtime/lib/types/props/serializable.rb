@@ -233,7 +233,38 @@ module T::Props::Serializable::DecoratorMethods
       enqueue_lazy_method_definition!(:__t_props_generated_serialize) { generate_serialize_source }
       enqueue_lazy_method_definition!(:__t_props_generated_deserialize) { generate_deserialize_source }
     end
+    maybe_specialize_from_hash
     res
+  end
+
+  # T::Props::Serializable::ClassMethods#from_hash/#from_hash! are a fast path that
+  # allocates + deserializes directly instead of hopping through the decorator. That
+  # is only correct when the decorator hasn't overridden #from_hash (via a plugin's
+  # DecoratorMethods). When it has, install class-level from_hash/from_hash! that
+  # restore the decorator hop so the override keeps taking effect. Called at
+  # prop-definition and plugin-application time (a finite number of times per class,
+  # mirroring the prop_get/prop_set owner-check seam); subclasses inherit the
+  # delegating methods, which resolve `decorator` against the subclass at call time.
+  def plugin(mod)
+    super
+    maybe_specialize_from_hash
+  end
+
+  private def maybe_specialize_from_hash
+    return if method(:from_hash).owner == T::Props::Serializable::DecoratorMethods
+
+    klass = decorated_class
+    # Skip if from_hash is already defined directly on the class's singleton, either
+    # by a previous call here (idempotent) or by a user's own `def self.from_hash`
+    # (which we must not clobber).
+    return if klass.singleton_class.instance_methods(false).include?(:from_hash)
+
+    klass.define_singleton_method(:from_hash) do |hash, strict=false|
+      decorator.from_hash(hash, strict)
+    end
+    klass.define_singleton_method(:from_hash!) do |hash|
+      decorator.from_hash(hash, true)
+    end
   end
 
   private def generate_serialize_source
@@ -389,14 +420,31 @@ module T::Props::Serializable::ClassMethods
 
   # Allocate a new instance and call {#deserialize} to load a new
   # object from a hash.
+  #
+  # This is the fast path: it inlines the body of the default
+  # {T::Props::Serializable::DecoratorMethods#from_hash} to skip the hop through
+  # the decorator (paid again for every nested subdoc). It is only valid when the
+  # decorator hasn't overridden `#from_hash`; when it has, `maybe_specialize_from_hash`
+  # installs a class-level `from_hash`/`from_hash!` that restores the decorator hop.
+  # `#deserialize` stays a virtual call so user overrides of it keep working.
   # @return [Serializable]
   def from_hash(hash, strict=false)
-    self.decorator.from_hash(hash, strict)
+    raise ArgumentError.new("#{hash.inspect} provided to from_hash") if !(hash && hash.is_a?(Hash))
+
+    i = allocate
+    i.deserialize(hash, strict)
+
+    i
   end
 
   # Equivalent to {.from_hash} with `strict` set to true.
   # @return [Serializable]
   def from_hash!(hash)
-    self.decorator.from_hash(hash, true)
+    raise ArgumentError.new("#{hash.inspect} provided to from_hash") if !(hash && hash.is_a?(Hash))
+
+    i = allocate
+    i.deserialize(hash, true)
+
+    i
   end
 end
