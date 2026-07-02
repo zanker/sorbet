@@ -14,12 +14,16 @@ class T::Private::Types::SimplePairUnion < T::Types::Union
   # @param type_a [T::Types::Simple]
   # @param type_b [T::Types::Simple]
   def initialize(type_a, type_b)
-    if type_a == type_b
+    # Both args are always T::Types::Simple, so identical raw modules are exactly
+    # the duplicates we need to reject; this avoids a name-based `==`.
+    raw_a = type_a.raw_type
+    raw_b = type_b.raw_type
+    if raw_a.equal?(raw_b)
       raise DuplicateType.new("#{type_a} == #{type_b}")
     end
 
-    @raw_a = type_a.raw_type
-    @raw_b = type_b.raw_type
+    @raw_a = raw_a
+    @raw_b = raw_b
   end
 
   # @override Union

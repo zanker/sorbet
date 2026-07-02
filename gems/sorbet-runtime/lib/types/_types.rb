@@ -53,7 +53,9 @@ module T
 
   # T.all(<Type>, <Type>, ...) -- matches an object that has all of the types listed
   def self.all(type_a, type_b, *types)
-    T::Types::Intersection.new([type_a, type_b] + types)
+    # `types` is a freshly-allocated splat array, so we prepend into it instead of
+    # building two more throwaway arrays with `[type_a, type_b] + types`.
+    T::Types::Intersection.new(types.unshift(type_a, type_b))
   end
 
   # Matches any of the listed values

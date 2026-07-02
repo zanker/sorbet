@@ -83,6 +83,17 @@ module T::Types
       )
     end
 
+    # overrides Base
+    #
+    # Raw-module identity implies name equality, so this is a sound one-directional
+    # fast path over the name-based comparison in `Base#==`; anything it doesn't
+    # short-circuit falls through to `super` for identical semantics.
+    def ==(other)
+      other.equal?(self) ||
+        (other.instance_of?(T::Types::Simple) && instance_of?(T::Types::Simple) && other.raw_type.equal?(@raw_type)) ||
+        super
+    end
+
     module Private
       module Pool
         CACHE_FROZEN_OBJECTS = begin

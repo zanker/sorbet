@@ -166,11 +166,13 @@ module T::Types
           begin
             # The `equal?` checks are an identity fast path: NIL_TYPE is the pooled
             # `coerce(NilClass)` instance, so it hits on every normal `T.nilable` call.
-            # The `==` fallbacks preserve semantics for hand-constructed
-            # `Simple.new(NilClass)` instances that bypass the pool.
-            if type_b.equal?(T::Utils::Nilable::NIL_TYPE) || type_b == T::Utils::Nilable::NIL_TYPE
+            # The `raw_type.equal?(NilClass)` fallbacks preserve semantics for
+            # hand-constructed `Simple.new(NilClass)` instances that bypass the pool,
+            # without paying for a name-based `==` on the common non-nil path (both
+            # operands are always `T::Types::Simple` here).
+            if type_b.equal?(T::Utils::Nilable::NIL_TYPE) || type_b.raw_type.equal?(NilClass)
               type_a.to_nilable
-            elsif type_a.equal?(T::Utils::Nilable::NIL_TYPE) || type_a == T::Utils::Nilable::NIL_TYPE
+            elsif type_a.equal?(T::Utils::Nilable::NIL_TYPE) || type_a.raw_type.equal?(NilClass)
               type_b.to_nilable
             else
               T::Private::Types::SimplePairUnion.new(type_a, type_b)
