@@ -144,7 +144,13 @@ module T::Props
         lazily_defined_vm_methods.delete(name)
       end
 
-      sig { params(name: Symbol, fallback: T.untyped, blk: T.proc.returns(String)).void }
+      # checked(:never) - internal definition-time helper; its args (a Symbol,
+      # a fallback proc, and a source-returning block) are all in-repo inputs
+      # that gain nothing from runtime checking. Adding the `fallback:` kwarg
+      # would otherwise route every call through the kwargs-validation wrapper,
+      # allocating a kwargs hash + validation objects per prop on every
+      # (re)definition -- notably once per inherited prop when subclassing.
+      sig { params(name: Symbol, fallback: T.untyped, blk: T.proc.returns(String)).void.checked(:never) }
       private def enqueue_lazy_method_definition!(name, fallback: nil, &blk)
         methods = lazily_defined_methods
         lazily_defined_method_fallbacks[name] = fallback if fallback
