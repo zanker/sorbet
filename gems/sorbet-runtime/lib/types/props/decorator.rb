@@ -719,21 +719,29 @@ class T::Props::Decorator
 
     # Fast path: bulk-import the parent's already-built prop tables in one shot
     # rather than replaying the full per-prop add_prop_definition chain for every
-    # inherited prop. Gated so it is a byte-identical shortcut, never a behavior
-    # change:
+    # inherited prop. The per-prop loop below runs the CHILD decorator's
+    # add_prop_definition and clobbers accessors on the child, so every gate
+    # condition reasons about the child (plugins extend the decorator INSTANCE, so
+    # a child can carry an override the parent lacks). Gated so it is a
+    # behavior-identical shortcut, never a behavior change:
     #   * child has no props of its own yet, so we can adopt the parent's frozen
     #     tables wholesale instead of merging into an existing set;
-    #   * child uses the same decorator class as the parent, which (since the
-    #     child's plugins were just concat'd from the parent above, so both
-    #     decorators extend the same modules in the same order) makes their whole
-    #     method resolution identical -- in particular prop_get/prop_set owners
-    #     match, so the getter/setter clobber loop below would be a no-op;
-    #   * every module in the parent's add_prop_definition super-chain is stock,
-    #     so no plugin has injected per-prop bookkeeping that the bulk copy would
-    #     skip. Any override falls through to the per-prop loop unchanged.
+    #   * child uses the same decorator class as the parent;
+    #   * both the child's and the parent's add_prop_definition super-chains are
+    #     stock, so no plugin has injected per-prop bookkeeping that the bulk copy
+    #     would skip (parent's stockness makes copying its tables equivalent to
+    #     the child rebuilding them);
+    #   * the child's prop_get/prop_set owners match the parent's, so the
+    #     getter/setter clobber loop below would be a no-op and can be skipped
+    #     (a child with a prop_get/prop_set-overriding plugin the parent lacks has
+    #     divergent resolution despite an equal decorator class).
+    # Any mismatch falls through to the per-prop loop unchanged.
     if child_decorator.props.empty? &&
        child_decorator.class.equal?(self.class) &&
-       stock_add_prop_pipeline?
+       stock_add_prop_pipeline?(child_decorator) &&
+       stock_add_prop_pipeline?(self) &&
+       child_decorator.method(:prop_get).owner == method(:prop_get).owner &&
+       child_decorator.method(:prop_set).owner == method(:prop_set).owner
       child_decorator.import_inherited_props(parent_props, self)
       return
     end
@@ -786,15 +794,18 @@ class T::Props::Decorator
     ]
   end
 
-  # True iff every module in this decorator's add_prop_definition super-chain is
-  # one of the stock implementations -- i.e. no plugin has overridden it with
-  # per-prop bookkeeping that the bulk-import path would silently skip. Walks the
-  # chain (rather than checking only the entry owner) so a plugin spliced in
-  # below the stock entry point is still caught.
-  sig { returns(T::Boolean).checked(:never) }
-  private def stock_add_prop_pipeline?
+  # True iff every module in `target`'s add_prop_definition super-chain is one of
+  # the stock implementations -- i.e. no plugin has overridden it with per-prop
+  # bookkeeping that the bulk-import path would silently skip. Walks the chain
+  # (rather than checking only the entry owner) so a plugin spliced in below the
+  # stock entry point is still caught. Evaluated against a passed-in decorator
+  # (not just `self`) because it is the CHILD's pipeline whose per-prop
+  # bookkeeping the bulk copy replaces -- plugins extend the decorator instance,
+  # so the child can carry an override the parent lacks.
+  sig { params(target: T::Props::Decorator).returns(T::Boolean).checked(:never) }
+  private def stock_add_prop_pipeline?(target)
     owners = T::Props::Decorator.stock_add_prop_owners
-    m = T.let(method(:add_prop_definition), T.nilable(Method))
+    m = T.let(target.method(:add_prop_definition), T.nilable(Method))
     while m
       return false unless owners.include?(m.owner)
       m = m.super_method
