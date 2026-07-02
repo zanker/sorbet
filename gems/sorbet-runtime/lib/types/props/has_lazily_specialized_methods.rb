@@ -80,7 +80,7 @@ module T::Props
     module DecoratorMethods
       extend T::Sig
 
-      sig { returns(T::Hash[Symbol, T.proc.returns(String)]).checked(:never) }
+      sig { returns(T::Hash[Symbol, Symbol]).checked(:never) }
       private def lazily_defined_methods
         @lazily_defined_methods ||= {}
       end
@@ -94,7 +94,7 @@ module T::Props
         @lazily_defined_method_fallbacks ||= {}
       end
 
-      sig { returns(T::Hash[Symbol, T.untyped]).checked(:never) }
+      sig { returns(T::Hash[Symbol, Symbol]).checked(:never) }
       private def lazily_defined_vm_methods
         @lazily_defined_vm_methods ||= {}
       end
@@ -118,13 +118,13 @@ module T::Props
           return
         end
 
-        blk = lazily_defined_methods[name]
+        generator = lazily_defined_methods[name]
         # A concurrent first call can have already evaluated and removed
         # this entry; the specialized method is installed, so the
         # placeholder's retry dispatch will reach it directly.
-        return if blk.nil?
+        return if generator.nil?
 
-        source = blk.call.to_s
+        source = send(generator).to_s
 
         cls = decorated_class
         mod = HasLazilySpecializedMethods.compiled_module_for(source)
@@ -144,38 +144,49 @@ module T::Props
           raise SourceEvaluationDisabled.new
         end
 
-        blk = lazily_defined_vm_methods[name]
+        generator = lazily_defined_vm_methods[name]
         # See eval_lazily_defined_method!.
-        return if blk.nil?
+        return if generator.nil?
 
-        blk.call
+        send(generator)
 
         cls = decorated_class
         cls.send(:private, name)
         lazily_defined_vm_methods.delete(name)
       end
 
-      # checked(:never) - internal definition-time helper; its args (a Symbol,
-      # a fallback proc, and a source-returning block) are all in-repo inputs
-      # that gain nothing from runtime checking. Adding the `fallback:` kwarg
-      # would otherwise route every call through the kwargs-validation wrapper,
-      # allocating a kwargs hash + validation objects per prop on every
-      # (re)definition -- notably once per inherited prop when subclassing.
-      sig { params(name: Symbol, fallback: T.untyped, blk: T.proc.returns(String)).void.checked(:never) }
-      private def enqueue_lazy_method_definition!(name, fallback: nil, &blk)
+      # checked(:never) - internal definition-time helper; its args (a Symbol
+      # name, a fallback proc, and a Symbol naming a zero-arg source-returning
+      # generator method) are all in-repo inputs that gain nothing from
+      # runtime checking. Adding the `fallback:` kwarg would otherwise route
+      # every call through the kwargs-validation wrapper, allocating a kwargs
+      # hash + validation objects per prop on every (re)definition -- notably
+      # once per inherited prop when subclassing.
+      #
+      # `generator` is a Symbol (not a block) naming a private generator
+      # method (e.g. :generate_serialize_source) that's invoked with `send`
+      # when the lazy method is finally evaluated. Every call site passes the
+      # same literal generator name for a given `name`, so this carries the
+      # same information as the old per-call block literal with no Proc
+      # allocation.
+      sig { params(name: Symbol, generator: Symbol, fallback: T.untyped).void.checked(:never) }
+      private def enqueue_lazy_method_definition!(name, generator, fallback: nil)
         methods = lazily_defined_methods
         lazily_defined_method_fallbacks[name] = fallback if fallback
         if methods.key?(name)
           # The placeholder installed below is already in place (every prop
           # addition lands here, so this is hit from the second prop of a
           # class onward, and again for every prop re-added to a subclass).
-          # It reads the generator from the hash at call time, so updating
-          # the entry suffices; skipping the re-install avoids 2-4 method
-          # table writes (and their cache invalidations) per addition.
-          methods[name] = blk
+          # It reads the generator from the hash at call time. Every call
+          # site names the same generator for a given `name`, so once
+          # recorded the entry never actually changes; skip the Hash write
+          # (as well as the placeholder re-install) in that -- the common --
+          # case.
+          return if methods[name] == generator
+          methods[name] = generator
           return
         end
-        methods[name] = blk
+        methods[name] = generator
 
         cls = decorated_class
         if cls.method_defined?(name) || cls.private_method_defined?(name)
@@ -193,15 +204,16 @@ module T::Props
         cls.send(:private, name)
       end
 
-      sig { params(name: Symbol, blk: T.untyped).void }
-      private def enqueue_lazy_vm_method_definition!(name, &blk)
+      sig { params(name: Symbol, generator: Symbol).void }
+      private def enqueue_lazy_vm_method_definition!(name, generator)
         methods = lazily_defined_vm_methods
         if methods.key?(name)
           # See enqueue_lazy_method_definition!.
-          methods[name] = blk
+          return if methods[name] == generator
+          methods[name] = generator
           return
         end
-        methods[name] = blk
+        methods[name] = generator
 
         cls = decorated_class
         cls.send(:define_method, name) do |*args|
@@ -220,7 +232,7 @@ module T::Props
 
         # The frozen_string_literal prefix is applied centrally in
         # compiled_module_for, so both paths flow the same prefixed source.
-        source = lazily_defined_methods.values.map(&:call).map(&:to_s).join("\n\n")
+        source = lazily_defined_methods.values.map { |generator| send(generator).to_s }.join("\n\n")
 
         cls = decorated_class
         mod = HasLazilySpecializedMethods.compiled_module_for(source)
@@ -235,7 +247,7 @@ module T::Props
       def eagerly_define_lazy_vm_methods!
         return if lazily_defined_vm_methods.empty?
 
-        lazily_defined_vm_methods.values.map(&:call)
+        lazily_defined_vm_methods.values.each { |generator| send(generator) }
 
         cls = decorated_class
         lazily_defined_vm_methods.each_key { |name| cls.send(:private, name) }

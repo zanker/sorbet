@@ -227,11 +227,11 @@ module T::Props::Serializable::DecoratorMethods
     res = super
     prop_by_serialized_forms[serialized_form] = prop
     if T::Configuration.use_vm_prop_serde?
-      enqueue_lazy_vm_method_definition!(:__t_props_generated_serialize) { generate_serialize2 }
-      enqueue_lazy_vm_method_definition!(:__t_props_generated_deserialize) { generate_deserialize2 }
+      enqueue_lazy_vm_method_definition!(:__t_props_generated_serialize, :generate_serialize2)
+      enqueue_lazy_vm_method_definition!(:__t_props_generated_deserialize, :generate_deserialize2)
     else
-      enqueue_lazy_method_definition!(:__t_props_generated_serialize) { generate_serialize_source }
-      enqueue_lazy_method_definition!(:__t_props_generated_deserialize) { generate_deserialize_source }
+      enqueue_lazy_method_definition!(:__t_props_generated_serialize, :generate_serialize_source)
+      enqueue_lazy_method_definition!(:__t_props_generated_deserialize, :generate_deserialize_source)
     end
     maybe_specialize_from_hash
     res
@@ -249,10 +249,17 @@ module T::Props::Serializable::DecoratorMethods
   # `super` to the decorator hop rather than to the fast path.
   def plugin(mod)
     super
+    # A plugin's DecoratorMethods (applied by `super`, above) is the only thing
+    # that can change `method(:from_hash).owner`, so force a re-check here and
+    # let prop-definition-time calls trust the memoized result below.
+    @from_hash_specialization_checked = false
     maybe_specialize_from_hash
   end
 
   private def maybe_specialize_from_hash
+    return if @from_hash_specialization_checked
+    @from_hash_specialization_checked = true
+
     return if method(:from_hash).owner == T::Props::Serializable::DecoratorMethods
 
     decorated_class.extend(T::Props::Serializable::DecoratorFromHash)

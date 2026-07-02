@@ -47,7 +47,7 @@ module T::Props::WeakConstructor::DecoratorMethods
 
   def add_prop_definition(prop, rules)
     res = super
-    enqueue_lazy_method_definition!(:__t_props_generated_initialize, fallback: INTERPRETED_INITIALIZE_FALLBACK) { generate_initialize_source }
+    enqueue_lazy_method_definition!(:__t_props_generated_initialize, :generate_initialize_source, fallback: INTERPRETED_INITIALIZE_FALLBACK)
     res
   end
 
