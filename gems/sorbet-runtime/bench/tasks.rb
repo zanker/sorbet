@@ -7,6 +7,7 @@ require_relative 'constructor'
 require_relative 'deserialize'
 require_relative 'prop_definition'
 require_relative 'prop_validation'
+require_relative 'serialize'
 require_relative 'serialize_custom_type'
 require_relative 'sigs'
 require_relative 'tutils'
@@ -40,6 +41,10 @@ namespace :bench do
 
   task :prop_validation do
     SorbetBenchmarks::PropValidation.run
+  end
+
+  task :serialize do
+    SorbetBenchmarks::Serialize.run
   end
 
   task :serialize_custom_type do
