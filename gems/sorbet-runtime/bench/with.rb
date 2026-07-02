@@ -41,9 +41,10 @@ module SorbetBenchmarks
       GC.enable
 
       ns_per_iter = duration_s * 1_000_000_000 / (iterations_of_block * iterations_in_block)
+      allocs_per_iter = (after_alloc - before_alloc) / (iterations_of_block * iterations_in_block)
       duration_str = ns_per_iter >= 1000 ? "#{(ns_per_iter / 1000).round(3)} μs" : "#{ns_per_iter.round(3)} ns"
       puts "#{name}: #{duration_str}"
-      puts "Allocations for #{name}: #{after_alloc - before_alloc}"
+      puts "Allocations per iteration for #{name}: #{allocs_per_iter}"
     end
 
     def self.run
