@@ -28,7 +28,15 @@ module T::Private::ClassUtils
     end
   end
 
-  def self.def_with_visibility(mod, name, visibility, method=nil, &block)
+  # `ruby2_keywords:` controls how we decide whether to flag the newly defined method
+  # with `ruby2_keywords`:
+  #   :detect (default) - inspect `instance_method(name).parameters` to determine whether
+  #     the block declares a bare rest arg and no keywords (the only shape `ruby2_keywords`
+  #     accepts).
+  #   :always - skip the interrogation and call `ruby2_keywords(name)` unconditionally.
+  #     Only pass this when `block` is statically known to be `|*args, &blk|` (a bare rest,
+  #     no keywords), i.e. the caller has already proven what :detect would have computed.
+  def self.def_with_visibility(mod, name, visibility, method=nil, ruby2_keywords: :detect, &block)
     mod.module_exec do
       # Start a visibility (public/protected/private) region, so that
       # all of the method redefinitions happen with the right visibility
@@ -44,11 +52,15 @@ module T::Private::ClassUtils
       end
 
       if block && block.arity < 0 && respond_to?(:ruby2_keywords, true)
-        # Fetch .parameters once: each call builds a fresh array.
-        parameters = instance_method(name).parameters
-        has_rest = parameters.any? { |kind, _| kind == :rest }
-        has_keywords = parameters.any? { |kind, _| kind == :keyrest || kind == :keyreq || kind == :key }
-        ruby2_keywords(name) if has_rest && !has_keywords
+        if ruby2_keywords == :always
+          self.ruby2_keywords(name)
+        else
+          # Fetch .parameters once: each call builds a fresh array.
+          parameters = instance_method(name).parameters
+          has_rest = parameters.any? { |kind, _| kind == :rest }
+          has_keywords = parameters.any? { |kind, _| kind == :keyrest || kind == :keyreq || kind == :key }
+          self.ruby2_keywords(name) if has_rest && !has_keywords
+        end
       end
     end
   end
@@ -64,7 +76,7 @@ module T::Private::ClassUtils
   #
   # Does not share code with `replace_method_with_handle`, for performance (do
   # not want to increase the call stack, as this is a very sensitive code path).
-  def self.replace_method(original_method, mod, name, &blk)
+  def self.replace_method(original_method, mod, name, ruby2_keywords: :detect, &blk)
     original_visibility = visibility_method_name(mod, name)
     original_owner = original_method.owner
 
@@ -90,7 +102,7 @@ module T::Private::ClassUtils
 
     T::Configuration.without_ruby_warnings do
       T::Private::DeclState.current.without_on_method_added do
-        def_with_visibility(mod, name, original_visibility, &blk)
+        def_with_visibility(mod, name, original_visibility, ruby2_keywords: ruby2_keywords, &blk)
       end
     end
 

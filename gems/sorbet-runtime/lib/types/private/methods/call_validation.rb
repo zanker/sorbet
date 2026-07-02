@@ -179,7 +179,8 @@ module T::Private::Methods::CallValidation
   end
 
   def self.create_validator_slow_skip_block_type(mod, original_method, method_sig, original_visibility)
-    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
+    # ruby2_keywords: :always -- the block below is `|*args, &blk|` (bare rest, no keywords).
+    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, ruby2_keywords: :always) do |*args, &blk|
       CallValidation.validate_call_skip_block_type(self, original_method, method_sig, args, blk)
     end
   end
@@ -261,7 +262,8 @@ module T::Private::Methods::CallValidation
   end
 
   def self.create_validator_slow(mod, original_method, method_sig, original_visibility)
-    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
+    # ruby2_keywords: :always -- the block below is `|*args, &blk|` (bare rest, no keywords).
+    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, ruby2_keywords: :always) do |*args, &blk|
       CallValidation.validate_call(self, original_method, method_sig, args, blk)
     end
   end
@@ -285,7 +287,10 @@ module T::Private::Methods::CallValidation
     return_type = method_sig.effective_return_type
     return_type = nil if return_type.is_a?(T::Private::Types::Void)
 
-    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
+    # ruby2_keywords: :always -- the block below is `|*args, &blk|` (bare rest, no keywords). If this
+    # block's parameter list ever changes (e.g. to accept `**kwargs` directly), this must go back to
+    # :detect (or be removed, if `ruby2_keywords` no longer applies).
+    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility, ruby2_keywords: :always) do |*args, &blk|
       # Split off a trailing kwargs hash exactly like `Signature#each_args_value_type` does (this path is
       # only chosen when `kwarg_types` is non-empty and there is no keyrest, so the general condition there
       # reduces to this). NOTE: like the slow path, we don't validate for missing or extra kwargs; the

@@ -356,7 +356,8 @@ module T::Private::Methods
     # This wrapper is very slow, so it will subsequently re-wrap with a much faster wrapper
     # (or unwrap back to the original method).
     key = method_owner_and_name_to_key(mod, method_name)
-    T::Private::ClassUtils.replace_method(original_method, mod, method_name) do |*args, &blk|
+    # ruby2_keywords: :always -- the block below is `|*args, &blk|` (bare rest, no keywords).
+    T::Private::ClassUtils.replace_method(original_method, mod, method_name, ruby2_keywords: :always) do |*args, &blk|
       method_sig = T::Private::Methods.maybe_run_sig_block_for_key(key)
       method_sig ||= T::Private::Methods._handle_missing_method_signature(
         self,
