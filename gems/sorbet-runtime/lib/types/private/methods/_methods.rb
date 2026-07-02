@@ -550,8 +550,11 @@ module T::Private::Methods
   end
 
   # use this directly if you don't want/need to box up the method into an object to pass to method_to_key.
+  # NB: object_id is used (rather than the owner itself) so that these keys remain valid Hash
+  # keys (via #hash/#eql?) without needing to override those methods on every Module; MRI never
+  # reuses an object_id for a live object, and these keys don't outlive the modules they name.
   private_class_method def self.method_owner_and_name_to_key(owner, name)
-    "#{owner.object_id}##{name}"
+    [owner.object_id, name].freeze
   end
 
   private_class_method def self.method_to_key(method)
@@ -570,7 +573,7 @@ module T::Private::Methods
         # We already ran the sig block, perhaps in another thread.
         return sig
       else
-        raise "No `sig` wrapper for #{key}. This is likely a bug in sorbet-runtime. If you can reproduce, please report an issue."
+        raise "No `sig` wrapper for #{key[0]}##{key[1]}. This is likely a bug in sorbet-runtime. If you can reproduce, please report an issue."
       end
     end
 
@@ -599,9 +602,13 @@ module T::Private::Methods
     end
 
     loop do
-      first_wrapper = @sig_wrappers.first
-      break unless first_wrapper
-      key, = first_wrapper
+      key = nil
+      # each_key avoids allocating the [k, v] pair that Hash#first would build.
+      @sig_wrappers.each_key do |k| # rubocop:disable Lint/UnreachableLoop -- intentionally only peeking the first key
+        key = k
+        break
+      end
+      break unless key
       run_sig_block_for_key(key, force_type_init: force_type_init)
     end
 

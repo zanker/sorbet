@@ -45,9 +45,9 @@ module T::Private::Methods
   @installed_hooks = T.let({}, T::Hash[Module, TrueClass])
   @modules_with_final = T.let({}, T::Hash[Module, T::Hash[Symbol, TrueClass]])
   @was_ever_final_names = T.let({}, T::Hash[Symbol, TrueClass])
-  @sig_wrappers = T.let({}, T::Hash[String, T.proc.returns(Signature)])
-  @signatures_by_method = T.let({}, T::Hash[String, Signature])
-  @sigs_that_raised = T.let({}, T::Hash[String, TrueClass])
+  @sig_wrappers = T.let({}, T::Hash[[Integer, Symbol], T.proc.returns(Signature)])
+  @signatures_by_method = T.let({}, T::Hash[[Integer, Symbol], Signature])
+  @sigs_that_raised = T.let({}, T::Hash[[Integer, Symbol], TrueClass])
   @old_hooks = T.let(nil, T.nilable([UnboundMethod, UnboundMethod, UnboundMethod]))
 
   sig { params(mod: Module, method_name: Symbol, dsl_name: Symbol).returns(T.nilable(DeclarationBlock)) }
@@ -117,7 +117,7 @@ module T::Private::Methods
   sig {params(method: UnboundMethod).returns(T.nilable(T::Private::Methods::Signature))}
   def self.maybe_run_sig_block_for_method(method); end
 
-  sig {params(key: String).returns(T.nilable(T::Private::Methods::Signature))}
+  sig {params(key: [Integer, Symbol]).returns(T.nilable(T::Private::Methods::Signature))}
   def self.maybe_run_sig_block_for_key(key); end
 
   sig {params(method: UnboundMethod).returns(T::Private::Methods::Signature)}
@@ -138,19 +138,19 @@ module T::Private::Methods
   sig {params(mod: T::Module[T.anything]).void}
   def self.install_hooks(mod); end
 
-  sig {params(key: String).returns(T.nilable(T::Private::Methods::Signature))}
+  sig {params(key: [Integer, Symbol]).returns(T.nilable(T::Private::Methods::Signature))}
   private_class_method def self.signature_for_key(key); end
 
-  sig {params(key: String).returns(T::Boolean)}
+  sig {params(key: [Integer, Symbol]).returns(T::Boolean)}
   private_class_method def self.has_sig_block_for_key(key); end
 
-  sig {params(owner: Module, name: T.any(Symbol, String)).returns(String)}
+  sig {params(owner: Module, name: Symbol).returns([Integer, Symbol])}
   private_class_method def self.method_owner_and_name_to_key(owner, name); end
 
-  sig {params(method: T.any(Method, UnboundMethod)).returns(String)}
+  sig {params(method: T.any(Method, UnboundMethod)).returns([Integer, Symbol])}
   private_class_method def self.method_to_key(method); end
 
-  sig {params(key: String, force_type_init: T::Boolean).returns(T::Private::Methods::Signature)}
+  sig {params(key: [Integer, Symbol], force_type_init: T::Boolean).returns(T::Private::Methods::Signature)}
   private_class_method def self.run_sig_block_for_key(key, force_type_init: false); end
 
   module MethodHooks
