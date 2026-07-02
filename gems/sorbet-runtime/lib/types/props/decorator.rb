@@ -727,10 +727,17 @@ class T::Props::Decorator
     #   * child has no props of its own yet, so we can adopt the parent's frozen
     #     tables wholesale instead of merging into an existing set;
     #   * child uses the same decorator class as the parent;
-    #   * both the child's and the parent's add_prop_definition super-chains are
-    #     stock, so no plugin has injected per-prop bookkeeping that the bulk copy
-    #     would skip (parent's stockness makes copying its tables equivalent to
-    #     the child rebuilding them);
+    #   * the child's and the parent's add_prop_definition super-chains are
+    #     identical and every owner in them is stock. Identity (not just each
+    #     being independently stock) is required: each stock DecoratorMethods
+    #     module hooks add_prop_definition and import_inherited_props as a pair,
+    #     and the child's import_inherited_props reads the PARENT decorator's own
+    #     plugin tables (props_with_defaults, props_without_defaults,
+    #     prop_by_serialized_forms). A parent missing a module the child has --
+    #     e.g. a bare `include T::Props` parent whose child is a full T::Struct --
+    #     lacks those reader methods, so the bulk copy would NoMethodError; such a
+    #     shape must take the per-prop loop, which only reads the parent's rules
+    #     Hashes and never its decorator tables;
     #   * the child's prop_get/prop_set owners match the parent's, so the
     #     getter/setter clobber loop below would be a no-op and can be skipped
     #     (a child with a prop_get/prop_set-overriding plugin the parent lacks has
@@ -738,8 +745,7 @@ class T::Props::Decorator
     # Any mismatch falls through to the per-prop loop unchanged.
     if child_decorator.props.empty? &&
        child_decorator.class.equal?(self.class) &&
-       stock_add_prop_pipeline?(child_decorator) &&
-       stock_add_prop_pipeline?(self) &&
+       matching_stock_add_prop_pipeline?(child_decorator) &&
        child_decorator.method(:prop_get).owner == method(:prop_get).owner &&
        child_decorator.method(:prop_set).owner == method(:prop_set).owner
       child_decorator.import_inherited_props(parent_props, self)
@@ -794,23 +800,34 @@ class T::Props::Decorator
     ]
   end
 
-  # True iff every module in `target`'s add_prop_definition super-chain is one of
-  # the stock implementations -- i.e. no plugin has overridden it with per-prop
-  # bookkeeping that the bulk-import path would silently skip. Walks the chain
-  # (rather than checking only the entry owner) so a plugin spliced in below the
-  # stock entry point is still caught. Evaluated against a passed-in decorator
-  # (not just `self`) because it is the CHILD's pipeline whose per-prop
-  # bookkeeping the bulk copy replaces -- plugins extend the decorator instance,
-  # so the child can carry an override the parent lacks.
-  sig { params(target: T::Props::Decorator).returns(T::Boolean).checked(:never) }
-  private def stock_add_prop_pipeline?(target)
+  # True iff the child decorator's add_prop_definition super-chain is identical to
+  # this (parent) decorator's AND every owner in both is one of the stock
+  # implementations. Two guarantees the bulk-import fast path needs, checked in a
+  # single lockstep walk:
+  #   * stock: no plugin has overridden add_prop_definition with per-prop
+  #     bookkeeping that the bulk copy would silently skip (walked, rather than
+  #     checking only the entry owner, so a plugin spliced in below the stock
+  #     entry point is still caught);
+  #   * identical: the child and parent carry the same DecoratorMethods modules.
+  #     Each stock module hooks add_prop_definition and import_inherited_props as a
+  #     pair, so an equal add_prop chain proves the parent also responds to every
+  #     table (props_with_defaults, prop_by_serialized_forms, ...) the child's
+  #     import_inherited_props reads off it. Plugins extend the decorator INSTANCE,
+  #     so a child can carry modules the parent lacks (e.g. a bare `include
+  #     T::Props` parent, whose add chain is just Decorator, inherited by a full
+  #     T::Struct child); a same-class check alone does not catch that.
+  sig { params(child_decorator: T::Props::Decorator).returns(T::Boolean).checked(:never) }
+  private def matching_stock_add_prop_pipeline?(child_decorator)
     owners = T::Props::Decorator.stock_add_prop_owners
-    m = T.let(target.method(:add_prop_definition), T.nilable(Method))
-    while m
-      return false unless owners.include?(m.owner)
-      m = m.super_method
+    cm = T.let(child_decorator.method(:add_prop_definition), T.nilable(Method))
+    pm = T.let(method(:add_prop_definition), T.nilable(Method))
+    while cm && pm
+      return false unless cm.owner.equal?(pm.owner)
+      return false unless owners.include?(cm.owner)
+      cm = cm.super_method
+      pm = pm.super_method
     end
-    true
+    cm.nil? && pm.nil?
   end
 
   # Bulk-import an ancestor's prop tables onto this (freshly created, prop-less)
