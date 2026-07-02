@@ -114,6 +114,17 @@ module T::Private::Methods::CallValidation
     optional_args_path = ok_for_specialized_path && can_skip_block_type && method_sig.kwarg_types.empty? &&
       parameters.all? { |(kind, _name)| kind == :req || kind == :opt || kind == :block }
 
+    # Mixes kwargs with positional args and/or a rest arg -- a shape excluded from every wrapper above
+    # (`kwargs_path` requires no positionals and no rest), so it would otherwise fall to the slow path.
+    # Unlike the wrappers above, this one keeps the slow path's own `ruby2_keywords`-flagged `|*args, &blk|`
+    # splat and `bind_call` forwarding, so argument splitting and every raised error match the slow path
+    # exactly; it just unrolls the generic `each_args_value_type` loop. Excludes `bind` and keyrest, which
+    # the slow path handles specially. See `create_validator_method_kwargs_positional`.
+    kwargs_positional_path = !ok_for_fast_path && !method_sig.bind && can_skip_block_type &&
+      method_sig.keyrest_type.nil? && !method_sig.kwarg_types.empty? &&
+      (!method_sig.arg_types.empty? || !method_sig.rest_type.nil?) &&
+      method_sig.arg_types.length < 5 && is_allowed_to_have_fast_path
+
     all_args_are_simple = ok_for_fast_path && method_sig.arg_types.all? { |_name, type| type.is_a?(T::Types::Simple) }
 
     effective_return_type = method_sig.effective_return_type
@@ -152,6 +163,8 @@ module T::Private::Methods::CallValidation
           create_validator_method_with_block(mod, original_method, method_sig, original_visibility)
         elsif optional_args_path
           create_validator_method_optional_args(mod, original_method, method_sig, original_visibility)
+        elsif kwargs_positional_path
+          create_validator_method_kwargs_positional(mod, original_method, method_sig, original_visibility)
         elsif can_skip_block_type
           # The Ruby VM already validates that any block passed to a method
           # must be either `nil` or a `Proc` object, so there's no need to also
@@ -250,6 +263,118 @@ module T::Private::Methods::CallValidation
   def self.create_validator_slow(mod, original_method, method_sig, original_visibility)
     T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
       CallValidation.validate_call(self, original_method, method_sig, args, blk)
+    end
+  end
+
+  # Specialized validator for sigs that combine positional args (and/or a rest arg) with keyword args.
+  # That shape is excluded from every wrapper in `create_validator_method`, so it would otherwise use
+  # `create_validator_slow_skip_block_type`. This is a hand-written, inlined specialization of that slow
+  # path: it keeps the same `ruby2_keywords`-flagged `|*args, &blk|` binding (applied by
+  # `def_with_visibility` because the block has a rest and no keywords) and the same `bind_call`
+  # forwarding, so argument splitting and every raised error (types, arity, missing/unknown keywords)
+  # are identical to the slow path. The win comes from unrolling `Signature#each_args_value_type` and
+  # using `valid?` on the hot path instead of always building an `error_message_for_obj`.
+  # Chosen only when `method_sig.bind` and `keyrest_type` are absent and the block type is skippable.
+  def self.create_validator_method_kwargs_positional(mod, original_method, method_sig, original_visibility)
+    arg_types = method_sig.arg_types
+    arg_count = arg_types.length
+    req_arg_count = method_sig.req_arg_count
+    kwarg_types = method_sig.kwarg_types
+    rest_type = method_sig.rest_type
+    rest_name = method_sig.rest_name
+    return_type = method_sig.effective_return_type
+    return_type = nil if return_type.is_a?(T::Private::Types::Void)
+
+    T::Private::ClassUtils.def_with_visibility(mod, method_sig.method_name, original_visibility) do |*args, &blk|
+      # Split off a trailing kwargs hash exactly like `Signature#each_args_value_type` does (this path is
+      # only chosen when `kwarg_types` is non-empty and there is no keyrest, so the general condition there
+      # reduces to this). NOTE: like the slow path, we don't validate for missing or extra kwargs; the
+      # `bind_call` below reproduces Ruby's own errors for those.
+      args_length = args.length
+      if args_length > req_arg_count && (last_arg = args[-1]).is_a?(Hash)
+        kwargs = last_arg
+        args_length -= 1
+      else
+        kwargs = nil
+      end
+
+      if rest_type.nil? && (args_length < req_arg_count || args_length > arg_count)
+        expected_str = req_arg_count.to_s
+        expected_str += "..#{arg_count}" if arg_count != req_arg_count
+        raise ArgumentError.new("wrong number of arguments (given #{args_length}, expected #{expected_str})")
+      end
+
+      it = 0
+      while it < args_length && it < arg_count
+        arg_type = arg_types[it]
+        arg = args[it]
+        unless arg_type[1].valid?(arg)
+          CallValidation.report_error(
+            method_sig,
+            arg_type[1].error_message_for_obj(arg),
+            'Parameter',
+            arg_type[0],
+            arg_type[1],
+            arg,
+            caller_offset: -1
+          )
+        end
+        it += 1
+      end
+
+      if rest_type
+        while it < args_length
+          arg = args[it]
+          unless rest_type.valid?(arg)
+            CallValidation.report_error(
+              method_sig,
+              rest_type.error_message_for_obj(arg),
+              'Parameter',
+              rest_name,
+              rest_type,
+              arg,
+              caller_offset: -1
+            )
+          end
+          it += 1
+        end
+      end
+
+      kwargs&.each do |name, val|
+        type = kwarg_types[name]
+        next unless type
+        next if type.valid?(val)
+        CallValidation.report_error(
+          method_sig,
+          type.error_message_for_obj(val),
+          'Parameter',
+          name,
+          type,
+          val,
+          caller_offset: 1
+        )
+      end
+
+      return_value = original_method.bind_call(self, *args, &blk)
+      if return_type.nil?
+        T::Private::Types::Void::VOID
+      else
+        unless return_type.valid?(return_value)
+          message = method_sig.effective_return_type.error_message_for_obj(return_value)
+          if message
+            CallValidation.report_error(
+              method_sig,
+              message,
+              'Return value',
+              nil,
+              method_sig.effective_return_type,
+              return_value,
+              caller_offset: -1
+            )
+          end
+        end
+        return_value
+      end
     end
   end
 
