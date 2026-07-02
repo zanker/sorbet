@@ -80,14 +80,13 @@ module T::Private::Methods::CallValidation
     # a trailing `key: val` into a positional hash. Reading from `original_method` costs one array per
     # wrap, off the hot path.
     parameters = original_method.parameters
+    # Signature-only facts (independent of `parameters` and the live fast-path flag), computed once
+    # per Signature and reused across every re-wrap. See `Signature#wrapper_shape`.
+    can_skip_block_type, all_args_simple, return_is_simple, return_is_void, return_is_ignorable =
+      method_sig.wrapper_shape
+
     has_fixed_arity = method_sig.kwarg_types.empty? && method_sig.rest_type.nil? && method_sig.keyrest_type.nil? &&
       parameters.all? { |(kind, _name)| kind == :req || kind == :block }
-
-    # nil implies block_type.nil?
-    # true implies !block_type.nil? and block_type.valid?(nil)
-    # false implies !block_type.nil? and !block_type.valid?(nil)
-    # This formulation avoids a type error without introducing extra method calls or local vars
-    can_skip_block_type = method_sig.block_type&.valid?(nil) != false
 
     ok_for_fast_path = has_fixed_arity && can_skip_block_type && !method_sig.bind && method_sig.arg_types.length < 5 && is_allowed_to_have_fast_path
 
@@ -125,21 +124,10 @@ module T::Private::Methods::CallValidation
       (!method_sig.arg_types.empty? || !method_sig.rest_type.nil?) &&
       method_sig.arg_types.length < 5 && is_allowed_to_have_fast_path
 
-    all_args_are_simple = ok_for_fast_path && method_sig.arg_types.all? { |_name, type| type.is_a?(T::Types::Simple) }
+    all_args_are_simple = ok_for_fast_path && all_args_simple
 
-    effective_return_type = method_sig.effective_return_type
-    simple_method = all_args_are_simple && effective_return_type.is_a?(T::Types::Simple)
-    simple_procedure = all_args_are_simple && effective_return_type.is_a?(T::Private::Types::Void)
-
-    # All the types for which valid? unconditionally returns `true`
-    return_is_ignorable =
-      effective_return_type.equal?(T::Types::Untyped::Private::INSTANCE) ||
-      effective_return_type.equal?(T::Types::Anything::Private::INSTANCE) ||
-      effective_return_type.equal?(T::Types::AttachedClassType::Private::INSTANCE) ||
-      effective_return_type.equal?(T::Types::SelfType::Private::INSTANCE) ||
-      effective_return_type.is_a?(T::Types::TypeParameter) ||
-      effective_return_type.is_a?(T::Types::TypeVariable) ||
-      (effective_return_type.is_a?(T::Types::Simple) && effective_return_type.raw_type.equal?(BasicObject))
+    simple_method = all_args_are_simple && return_is_simple
+    simple_procedure = all_args_are_simple && return_is_void
 
     returns_anything_method = all_args_are_simple && return_is_ignorable
 
@@ -151,7 +139,7 @@ module T::Private::Methods::CallValidation
           create_validator_method_skip_return_fast(mod, original_method, method_sig, original_visibility)
         elsif simple_procedure
           create_validator_procedure_fast(mod, original_method, method_sig, original_visibility)
-        elsif ok_for_fast_path && effective_return_type.is_a?(T::Private::Types::Void)
+        elsif ok_for_fast_path && return_is_void
           create_validator_procedure_medium(mod, original_method, method_sig, original_visibility)
         elsif ok_for_fast_path && return_is_ignorable
           create_validator_method_skip_return_medium(mod, original_method, method_sig, original_visibility)

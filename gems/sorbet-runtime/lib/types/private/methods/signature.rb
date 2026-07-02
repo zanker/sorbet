@@ -189,6 +189,33 @@ class T::Private::Methods::Signature
     @method.owner
   end
 
+  # Signature-only facts that `CallValidation.create_validator_method` needs on every (re-)wrap
+  # but that depend solely on this (immutable) signature -- not on the parameters of the method
+  # actually being wrapped, nor on the live `is_allowed_to_have_fast_path` flag. Computing them
+  # once per Signature lets each re-wrap skip the return-type-classification chain and the
+  # arg/block-type scans. Lazily memoized as a single frozen array (benign race: every thread
+  # computes the same values, same pattern as `Union#types`).
+  #
+  # Layout: [can_skip_block_type, all_args_simple, return_is_simple, return_is_void, return_is_ignorable]
+  def wrapper_shape
+    @wrapper_shape ||= begin
+      # nil implies block_type.nil?; true implies block_type.valid?(nil); false otherwise.
+      can_skip_block_type = @block_type&.valid?(nil) != false
+      all_args_simple = @arg_types.all? { |_name, type| type.is_a?(T::Types::Simple) }
+      ert = @effective_return_type
+      # All the types for which valid? unconditionally returns `true`.
+      return_is_ignorable =
+        ert.equal?(T::Types::Untyped::Private::INSTANCE) ||
+        ert.equal?(T::Types::Anything::Private::INSTANCE) ||
+        ert.equal?(T::Types::AttachedClassType::Private::INSTANCE) ||
+        ert.equal?(T::Types::SelfType::Private::INSTANCE) ||
+        ert.is_a?(T::Types::TypeParameter) ||
+        ert.is_a?(T::Types::TypeVariable) ||
+        (ert.is_a?(T::Types::Simple) && ert.raw_type.equal?(BasicObject))
+      [can_skip_block_type, all_args_simple, ert.is_a?(T::Types::Simple), ert.is_a?(T::Private::Types::Void), return_is_ignorable].freeze
+    end
+  end
+
   # @return [Hash] a mapping like `{arg_name: [val, type], ...}`, for only those args actually present.
   def each_args_value_type(args)
     # Manually split out args and kwargs based on ruby's behavior. Do not try to implement this by
