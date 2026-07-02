@@ -57,19 +57,33 @@ module T::Props
       raise 'Please use "extend", not "include" to attach this module'
     end
 
+    # Single copy of the class-hierarchy walk against the identity-keyed
+    # scalar-type map. Callers probe `klass` itself inline (the overwhelmingly
+    # common direct hit) and delegate only the superclass ancestry to here, so
+    # `scalar_type?` and `valid_serialization?` share one walk rather than
+    # duplicating it. Only reached for subclasses, so the call costs nothing on
+    # the common direct-hit path.
+    sig(:final) { params(klass: T.untyped, identity_types: T.untyped).returns(T::Boolean).checked(:never) }
+    private_class_method def self.identity_scalar_type?(klass, identity_types)
+      until klass.nil?
+        return true if identity_types[klass]
+        klass = klass.superclass
+      end
+      false
+    end
+
     sig(:final) { params(val: T.untyped).returns(T::Boolean).checked(:never) }
     def self.scalar_type?(val)
       klass = val.class
 
       # Fast path for the (overwhelmingly common) default config: probe a
       # compare_by_identity Hash keyed by the classes themselves, skipping
-      # both the `klass.name` call and the String hash/compare below.
+      # both the `klass.name` call and the String hash/compare below. Probe
+      # `klass` directly first so the common direct hit avoids both a `nil?`
+      # check and the delegated call; fall back to the shared ancestry walk.
       if (identity_types = T::Configuration.scalar_types_by_identity)
-        until klass.nil?
-          return true if identity_types[klass]
-          klass = klass.superclass
-        end
-        return false
+        return true if identity_types[klass]
+        return identity_scalar_type?(klass.superclass, identity_types)
       end
 
       # We don't need to check for val's included modules in
@@ -98,17 +112,16 @@ module T::Props
       when Array
         # Hoist the `scalar_types_by_identity` lookup (method dispatch + memo
         # read) out of the per-element loop; `scalar_type?` would otherwise
-        # re-run it for every element. Falls back to the per-element
+        # re-run it for every element. Mirror `scalar_type?`'s structure:
+        # probe each element's class directly, delegating only the ancestry
+        # walk to the shared helper. Falls back to the per-element
         # `scalar_type?` call when the identity map isn't available (custom
         # `scalar_types=` config), matching `scalar_type?`'s own fallback.
         if (identity_types = T::Configuration.scalar_types_by_identity)
           val.each do |v|
             klass = v.class
-            until klass.nil?
-              break if identity_types[klass]
-              klass = klass.superclass
-            end
-            return false if klass.nil?
+            next if identity_types[klass]
+            return false unless identity_scalar_type?(klass.superclass, identity_types)
           end
         else
           val.each do |v|
