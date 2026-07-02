@@ -40,6 +40,32 @@ module T::Props
       !@lazy_evaluation_disabled
     end
 
+    # The generated source for a lazily-defined method is a pure function of the
+    # prop shape (names, serialized forms, default literals, and fully-qualified
+    # type names), so byte-identical source is produced for every class of the
+    # same shape -- e.g. thousands of same-shaped T::Structs. Ruby parse+compile
+    # dominates prop-definition cost, so we compile each distinct source string
+    # exactly once into an anonymous module and hand the compiled method back to
+    # each class. Callers copy it onto the class with `define_method` (not
+    # `include`), which keeps the class's ancestry, method owner, super
+    # resolution, and placeholder-overwrite semantics identical to `class_eval`;
+    # only the constant-resolution cref differs (from the class to this module),
+    # which is immaterial because generated names are fully qualified from the
+    # top level.
+    @module_cache = T.let({}, T::Hash[String, Module])
+    @module_cache_mutex = T.let(Mutex.new, Mutex)
+
+    sig { params(source: String).returns(Module).checked(:never) }
+    def self.compiled_module_for(source)
+      @module_cache_mutex.synchronize do
+        @module_cache[source] ||= Module.new.tap do |m|
+          T::Configuration.without_ruby_warnings do
+            m.module_eval(source)
+          end
+        end
+      end
+    end
+
     module DecoratorMethods
       extend T::Sig
 
@@ -65,11 +91,12 @@ module T::Props
         # placeholder's retry dispatch will reach it directly.
         return if blk.nil?
 
-        source = blk.call
+        source = blk.call.to_s
 
         cls = decorated_class
+        mod = HasLazilySpecializedMethods.compiled_module_for(source)
         T::Configuration.without_ruby_warnings do
-          cls.class_eval(source.to_s)
+          cls.send(:define_method, name, mod.instance_method(name))
         end
         cls.send(:private, name)
         # Removing the entry records that no placeholder is installed, so a
@@ -156,8 +183,11 @@ module T::Props
         # rubocop:enable Style/StringConcatenation
 
         cls = decorated_class
-        cls.class_eval(source)
-        lazily_defined_methods.each_key { |name| cls.send(:private, name) }
+        mod = HasLazilySpecializedMethods.compiled_module_for(source)
+        lazily_defined_methods.each_key do |name|
+          cls.send(:define_method, name, mod.instance_method(name))
+          cls.send(:private, name)
+        end
         lazily_defined_methods.clear
       end
 
