@@ -28,6 +28,20 @@ module T::Props
     PROP_NAME_TYPE = T::Utils.coerce(Symbol)
     private_constant :PROP_NAME_TYPE
 
+    # Whether the hand-rolled `name: Symbol` guard should fire. The original sigs had no explicit
+    # `.checked`, so their `name` enforcement followed `default_checked_level`: with checks off
+    # (`:never`, or `:tests` with tests-checking disabled) the sig was left unwrapped and did *no*
+    # name check -- `decorator.prop_defined` then coerced a non-Symbol name via `to_sym`. This
+    # mirrors `CallValidation.dispatch_wrap`'s wrap decision against that default level so the guard
+    # only raises when the old wrapper would have. Evaluation order matters: `check_tests?` must run
+    # only for a `:tests` level, since reading it trapdoors `enable_checking_in_tests`. Read lazily
+    # (callers gate on a non-Symbol name first) so a plain `require` does not read
+    # `default_checked_level` and thereby forbid a later `T::Configuration.default_checked_level=`.
+    def self.prop_name_check_active?
+      level = T::Private::RuntimeLevels.default_checked_level
+      level == :always || (level == :tests && T::Private::RuntimeLevels.check_tests?)
+    end
+
     def props
       decorator.props
     end
@@ -120,10 +134,13 @@ module T::Props
     sig { params(name: Symbol, cls: T.untyped, rules: T.untyped).void.checked(:never) }
     def prop(name, cls, **rules)
       # Reproduces the `name: Symbol` check the (now-unchecked) sig used to perform: same message,
-      # kind, name, type, value, and `T::Configuration.call_validation_error_handler` routing.
-      unless name.is_a?(Symbol)
+      # kind, name, type, value, and `T::Configuration.call_validation_error_handler` routing -- but
+      # only when the default check level would have wrapped the sig (see `prop_name_check_active?`).
+      # `PROP_SIG` is captured from the known owner so the report is correct even when `self` is a
+      # subclass that reached this body via a `super`-forwarding override of `prop`.
+      if !name.is_a?(Symbol) && T::Props::ClassMethods.prop_name_check_active?
         T::Private::Methods::CallValidation.report_error(
-          T::Private::Methods.signature_for_method(method(__method__)),
+          PROP_SIG,
           PROP_NAME_TYPE.error_message_for_obj(name),
           'Parameter',
           :name,
@@ -158,10 +175,12 @@ module T::Props
     sig { params(name: Symbol, cls: T.untyped, rules: T.untyped).void.checked(:never) }
     def const(name, cls, **rules)
       # The name check must precede the immutable-argument check: the old sig wrapper raised the name
-      # TypeError before `const`'s body ran, so a bad name wins over the `ArgumentError` below.
-      unless name.is_a?(Symbol)
+      # TypeError before `const`'s body ran, so a bad name wins over the `ArgumentError` below. Gated
+      # on the default check level (see `prop_name_check_active?`) and reported against `CONST_SIG`
+      # from the known owner, for the same reasons as `prop` above.
+      if !name.is_a?(Symbol) && T::Props::ClassMethods.prop_name_check_active?
         T::Private::Methods::CallValidation.report_error(
-          T::Private::Methods.signature_for_method(method(__method__)),
+          CONST_SIG,
           PROP_NAME_TYPE.error_message_for_obj(name),
           'Parameter',
           :name,
@@ -183,9 +202,14 @@ module T::Props
     # Run the (unchecked) sig blocks now so `prop`/`const` are installed as their plain bodies rather
     # than the lazy first-call shim. Without this, the very first process-wide call would reach the
     # body through an extra shim frame, shifting the `caller_offset: -1` above by one; unwrapping here
-    # keeps the reported Caller location identical on every call, including the first.
-    T::Private::Methods.run_sig_block_for_method(instance_method(:prop))
-    T::Private::Methods.run_sig_block_for_method(instance_method(:const))
+    # keeps the reported Caller location identical on every call, including the first. Capture each
+    # resulting Signature from the known owner (`instance_method` on this module) so the guard's
+    # `report_error` names `T::Props::ClassMethods#prop`/`#const` regardless of how `self` reached it
+    # -- notably a subclass override forwarding via `super`, where a `method(__method__)` lookup on
+    # `self` would resolve to the unregistered override and hand `report_error` a `nil` signature.
+    PROP_SIG = T::Private::Methods.run_sig_block_for_method(instance_method(:prop))
+    CONST_SIG = T::Private::Methods.run_sig_block_for_method(instance_method(:const))
+    private_constant :PROP_SIG, :CONST_SIG
 
     def included(child)
       decorator.model_inherited(child)
