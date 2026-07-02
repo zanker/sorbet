@@ -50,16 +50,6 @@ module T::Private::Methods
   # - It's `nil` if we've finished building the sig
   DeclarationBlock = Struct.new(:mod, :method_name, :loc, :blk_or_decl, :final, :abstract, :override, :overridable)
 
-  # Minimal stand-in for Thread::Backtrace::Location covering the
-  # #path/#lineno/#to_s surface used by the sig_builder_error_handler default
-  # and the internal "pending sig" messages. Built lazily on error paths from a
-  # sig block's own source_location when T::Sig#sig skipped the eager capture.
-  DerivedSigLoc = Struct.new(:path, :lineno) do
-    def to_s
-      path ? "#{path}:#{lineno}" : "<unknown>"
-    end
-  end
-
   def self.declare_sig(mod, loc, arg, &blk)
     if T::Private::DeclState.current.active_declaration
       T::Private::DeclState.current.reset!
@@ -436,17 +426,6 @@ module T::Private::Methods
     method_sig
   end
 
-  # Reconstruct a sig declaration's location from its block when T::Sig#sig
-  # skipped the eager Kernel.caller_locations capture (the common case: no custom
-  # sig_builder_error_handler is installed). For a literal `sig { ... }` block the
-  # block's own source_location is the identical file:line the eager capture would
-  # have reported. Only consulted on error paths.
-  private_class_method def self.derived_sig_loc(declaration_block)
-    blk = declaration_block.blk_or_decl
-    path, lineno = blk.source_location if blk.is_a?(Proc)
-    DerivedSigLoc.new(path, lineno)
-  end
-
   # Executes the `sig` block, and converts the resulting Declaration
   # to a Signature.
   def self.run_sig(method_name, original_method, declaration_block)
@@ -454,7 +433,7 @@ module T::Private::Methods
       begin
         run_builder(declaration_block)
       rescue DeclBuilder::BuilderError => e
-        T::Configuration.sig_builder_error_handler(e, declaration_block.loc || derived_sig_loc(declaration_block))
+        T::Configuration.sig_builder_error_handler(e, declaration_block.loc)
         nil
       end
 
@@ -483,7 +462,7 @@ module T::Private::Methods
     blk_or_decl = declaration_block.blk_or_decl
     return blk_or_decl if blk_or_decl.is_a?(Declaration)
     if blk_or_decl.nil?
-      raise "DeclarationBlock for #{declaration_block.mod} at #{declaration_block.loc || '<unknown>'} should have already been unwrapped"
+      raise "DeclarationBlock for #{declaration_block.mod} at #{declaration_block.loc} should have already been unwrapped"
     end
 
     builder = DeclBuilder.new(
@@ -623,7 +602,7 @@ module T::Private::Methods
     current_declaration = T::Private::DeclState.current.active_declaration
     if !current_declaration.nil?
       T::Private::DeclState.current.reset!
-      raise "Cannot call `run_all_sig_blocks` while there is a pending `sig` block in #{current_declaration.mod} at #{current_declaration.loc || derived_sig_loc(current_declaration)}"
+      raise "Cannot call `run_all_sig_blocks` while there is a pending `sig` block in #{current_declaration.mod} at #{current_declaration.loc}"
     end
 
     loop do
