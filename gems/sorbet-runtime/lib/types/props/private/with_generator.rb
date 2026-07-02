@@ -22,20 +22,11 @@ module T::Props
     module WithGenerator
       CAN_USE_SYMBOL_NAME = RUBY_VERSION >= "3.3.0"
 
-      # Body installed when the fast path is available.
-      def self.generate_with(decorator, props, defaults)
-        sources = fast_sources(decorator, props, defaults)
-        sources ? sources.fetch(0) : delegating_with_source
-      end
-
-      # The apply half of the fast path (see fast_sources). When the fast path is
-      # unavailable this is a no-op that is never invoked (the delegating `with`
-      # body above never dispatches to it), but must still be a valid method so
-      # eager compilation succeeds.
-      def self.generate_with_apply(decorator, props, defaults)
-        sources = fast_sources(decorator, props, defaults)
-        sources ? sources.fetch(1) : noop_apply_source
-      end
+      # fast_sources produces both bodies from one eligibility decision + one
+      # derivation pass; the decorator's :generate_with_source concatenates them
+      # into a single lazily-compiled source, falling back to these delegating/
+      # no-op bodies when the fast path is unavailable (fast_sources => nil). See
+      # T::Props::Serializable::DecoratorMethods#generate_with_source.
 
       def self.delegating_with_source
         <<~RUBY

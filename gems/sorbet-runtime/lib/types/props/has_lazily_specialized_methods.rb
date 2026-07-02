@@ -103,6 +103,17 @@ module T::Props
         @lazily_defined_method_fallbacks ||= {}
       end
 
+      # Extra method names that a lazily-defined method's generated source also
+      # defines, and which should be installed from that same compiled module when
+      # the entry point is evaluated -- without each getting its own first-use
+      # placeholder or generator pass. Used for helper methods that are only ever
+      # reached from the (already-specialized) entry point, so they never need to
+      # trigger their own lazy evaluation. Maps entry name => [companion names].
+      sig { returns(T::Hash[Symbol, T::Array[Symbol]]).checked(:never) }
+      private def lazily_defined_method_companions
+        @lazily_defined_method_companions ||= {}
+      end
+
       # See lazily_defined_methods for the Symbol-or-block generator convention.
       sig { returns(T::Hash[Symbol, T.untyped]).checked(:never) }
       private def lazily_defined_vm_methods
@@ -138,10 +149,18 @@ module T::Props
 
         cls = decorated_class
         mod = HasLazilySpecializedMethods.compiled_module_for(source)
+        companions = lazily_defined_method_companions[name]
         T::Configuration.without_ruby_warnings do
           cls.send(:define_method, name, mod.instance_method(name))
+          # Companions are defined by the same source and installed together (see
+          # lazily_defined_method_companions). Installing them here -- not via
+          # their own placeholder -- means the entry point's first call defines
+          # them before it dispatches to them, and a re-eval (after a later prop
+          # addition re-enqueues the entry point) refreshes them to the new shape.
+          companions&.each { |companion| cls.send(:define_method, companion, mod.instance_method(companion)) }
         end
         cls.send(:private, name)
+        companions&.each { |companion| cls.send(:private, companion) }
         # Removing the entry records that no placeholder is installed, so a
         # later prop addition (possible, if unusual: props added after first
         # use) re-enqueues a fresh placeholder instead of being skipped.
@@ -182,11 +201,17 @@ module T::Props
       # DecoratorMethods extensions written against the pre-Symbol calling
       # convention, a trailing block is still accepted and stored in place of
       # the Symbol; see lazily_defined_methods for how each is dispatched.
-      sig { params(name: Symbol, generator: T.nilable(Symbol), fallback: T.untyped, blk: T.untyped).void.checked(:never) }
-      private def enqueue_lazy_method_definition!(name, generator=nil, fallback: nil, &blk)
+      #
+      # `also_defines` names companion methods that this generator's source also
+      # defines and that should be installed alongside `name` from the same
+      # compiled module (see lazily_defined_method_companions); pass a frozen
+      # constant array so no allocation is added per (re)definition.
+      sig { params(name: Symbol, generator: T.nilable(Symbol), fallback: T.untyped, also_defines: T.untyped, blk: T.untyped).void.checked(:never) }
+      private def enqueue_lazy_method_definition!(name, generator=nil, fallback: nil, also_defines: nil, &blk)
         generator ||= blk
         methods = lazily_defined_methods
         lazily_defined_method_fallbacks[name] = fallback if fallback
+        lazily_defined_method_companions[name] = also_defines if also_defines
         if methods.key?(name)
           # The placeholder installed below is already in place (every prop
           # addition lands here, so this is hit from the second prop of a
@@ -255,6 +280,14 @@ module T::Props
         lazily_defined_methods.each_key do |name|
           cls.send(:define_method, name, mod.instance_method(name))
           cls.send(:private, name)
+          # Companions are emitted into the same joined source, so they are
+          # present in `mod`; install them from it alongside their entry point
+          # (see lazily_defined_method_companions).
+          companions = lazily_defined_method_companions[name]
+          companions&.each do |companion|
+            cls.send(:define_method, companion, mod.instance_method(companion))
+            cls.send(:private, companion)
+          end
         end
         lazily_defined_methods.clear
       end

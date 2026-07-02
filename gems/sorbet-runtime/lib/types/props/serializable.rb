@@ -195,6 +195,19 @@ module T::Props::Serializable::DecoratorMethods
   end
   private_constant :INTERPRETED_WITH_FALLBACK
 
+  # The fast `with` (__t_props_generated_with) dispatches to a second generated
+  # method, __t_props_generated_with_apply, that runs against the freshly-allocated
+  # copy so its per-prop assignments can write ivars directly. Both bodies are
+  # emitted from the single :generate_with_source generator (see below) and share
+  # one eligibility decision + serde derivation, so the apply half is enqueued as a
+  # companion of the entry point rather than as its own lazily-defined method: one
+  # first-use placeholder, one generator invocation, both installed together. The
+  # companion needs no disabled-evaluation fallback -- it is only ever reached from
+  # an already-specialized fast `with`, and when evaluation is disabled `with` uses
+  # INTERPRETED_WITH_FALLBACK, which delegates without touching the apply half.
+  WITH_APPLY_COMPANIONS = [:__t_props_generated_with_apply].freeze
+  private_constant :WITH_APPLY_COMPANIONS
+
   # Heads up!
   #
   # There are already too many ad-hoc options on the prop DSL.
@@ -252,12 +265,11 @@ module T::Props::Serializable::DecoratorMethods
     end
     # `with`'s copy fast path is generated from the same source machinery
     # regardless of VM serde mode (its generator emits a delegating body in VM
-    # mode). Two methods are enqueued because the fast `with` dispatches to a
-    # second generated method that runs against the freshly-allocated copy. Only
-    # the entry point needs a disabled-evaluation fallback; the apply half is
-    # only ever reached from an already-specialized fast `with`.
-    enqueue_lazy_method_definition!(:__t_props_generated_with, :generate_with_source, fallback: INTERPRETED_WITH_FALLBACK)
-    enqueue_lazy_method_definition!(:__t_props_generated_with_apply, :generate_with_apply_source)
+    # mode). The generator emits both the `with` entry point and its
+    # `__t_props_generated_with_apply` helper, so the helper is enqueued as a
+    # companion (installed from the same compiled source, no separate placeholder
+    # or generator pass). See WITH_APPLY_COMPANIONS.
+    enqueue_lazy_method_definition!(:__t_props_generated_with, :generate_with_source, fallback: INTERPRETED_WITH_FALLBACK, also_defines: WITH_APPLY_COMPANIONS)
     maybe_specialize_from_hash
     res
   end
@@ -278,8 +290,7 @@ module T::Props::Serializable::DecoratorMethods
       enqueue_lazy_method_definition!(:__t_props_generated_serialize, :generate_serialize_source)
       enqueue_lazy_method_definition!(:__t_props_generated_deserialize, :generate_deserialize_source)
     end
-    enqueue_lazy_method_definition!(:__t_props_generated_with, :generate_with_source, fallback: INTERPRETED_WITH_FALLBACK)
-    enqueue_lazy_method_definition!(:__t_props_generated_with_apply, :generate_with_apply_source)
+    enqueue_lazy_method_definition!(:__t_props_generated_with, :generate_with_source, fallback: INTERPRETED_WITH_FALLBACK, also_defines: WITH_APPLY_COMPANIONS)
     maybe_specialize_from_hash
   end
 
@@ -315,12 +326,19 @@ module T::Props::Serializable::DecoratorMethods
     T::Props::Private::SerializerGenerator.generate(props)
   end
 
+  # Emits both `with` methods (the `__t_props_generated_with` entry point and its
+  # `__t_props_generated_with_apply` companion) from a single derivation.
+  # WithGenerator.fast_sources runs the full per-prop serialize + deserialize
+  # transform derivation and the eligibility owner-walk once and returns both
+  # bodies (or nil to delegate); concatenating them here lets the lazy seam compile
+  # them together and install the companion from the same module (see
+  # WITH_APPLY_COMPANIONS), so the derivation and the ISEQ compile each happen once
+  # per prop shape rather than once per method.
   private def generate_with_source
-    T::Props::Private::WithGenerator.generate_with(self, props, props_with_defaults || {})
-  end
-
-  private def generate_with_apply_source
-    T::Props::Private::WithGenerator.generate_with_apply(self, props, props_with_defaults || {})
+    with_body, apply_body =
+      T::Props::Private::WithGenerator.fast_sources(self, props, props_with_defaults || {}) ||
+      [T::Props::Private::WithGenerator.delegating_with_source, T::Props::Private::WithGenerator.noop_apply_source]
+    "#{with_body}\n#{apply_body}"
   end
 
   private def generate_deserialize_source
