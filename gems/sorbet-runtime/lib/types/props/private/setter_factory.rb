@@ -73,11 +73,15 @@ module T::Props
       # `roundtripping_module_name`) so `::Name` is safe to interpolate as an
       # absolute reference. Returns nil otherwise.
       #
-      # `NilClass`/`FalseClass` are excluded: they're the two Ruby-falsy
-      # values, and callers use a passing `is_a?` check as a proxy for "the
-      # hash held this prop" (`nil` can otherwise only come from a missing
-      # key, and `false` needs no such special-casing but is excluded for the
-      # same reasoning to keep this a single simple rule).
+      # Any type that a bare `nil` would satisfy is excluded. Callers use a
+      # passing `val.is_a?(::Name)` check as a proxy for "the hash held this
+      # prop" -- a missing key reads back as `nil`, so a raw type `nil` itself
+      # is an instance of (`NilClass` and its ancestors `Object`, `Kernel`,
+      # `BasicObject`) would let a missing key match, over-counting `found` and
+      # silently swallowing a genuinely unrecognized key. `FalseClass` is
+      # excluded too: a missing key reads as `nil` (not `false`) so it would be
+      # safe, but excluding it keeps the "no Ruby-falsy raw type is inlined"
+      # rule simple and matches the original conservative intent.
       sig { params(rules: T::Props::Decorator::Rules).returns(T.nilable(String)).checked(:never) }
       def self.inline_type_name(rules)
         return nil unless rules[:setter_validate].nil?
@@ -86,7 +90,7 @@ module T::Props
         return nil unless non_nil_type.is_a?(T::Types::Simple)
 
         raw_type = non_nil_type.raw_type
-        return nil if raw_type == NilClass || raw_type == FalseClass
+        return nil if nil.is_a?(raw_type) || raw_type == FalseClass
 
         roundtripping_module_name(raw_type)
       end

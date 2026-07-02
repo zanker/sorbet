@@ -58,17 +58,26 @@ module T::Props
         data = []
         parts = []
 
+        # `all_props` (a frozen `@props` snapshot) is read at a different instant
+        # than the live `props_with_defaults`/`props_without_defaults` hashes we
+        # iterate here: `Optional::DecoratorMethods#add_prop_definition` mutates
+        # those live hashes in place *before* `super` republishes `@props`, so a
+        # concurrent prop addition can make a key visible in the live hash before
+        # it lands in this snapshot. We therefore look it up with `[]` (not
+        # `fetch`) and treat a missing entry as "no inline fast path" -- the
+        # non-inlined branch is always correct, so a racy generation just loses
+        # one prop's optimization instead of raising `KeyError`.
         props_with_defaults.each_pair do |prop, apply_default|
           idx = data.size
           data << apply_default
-          parts << with_default_part(prop, apply_default, idx, all_props.fetch(prop))
+          parts << with_default_part(prop, apply_default, idx, all_props[prop])
         end
 
         props_without_defaults.each_pair do |prop, bound_setter|
           idx = data.size
           data << bound_setter
           parts << if without_defaults_semantics == CONSTRUCTOR
-            constructor_without_default_part(prop, idx, all_props.fetch(prop))
+            constructor_without_default_part(prop, idx, all_props[prop])
           else
             weak_without_default_part(prop, idx)
           end
@@ -106,12 +115,12 @@ module T::Props
       end
 
       T::Sig::WithoutRuntime.sig do
-        params(prop: Symbol, apply_default: T::Props::Private::ApplyDefault, idx: Integer, rules: T::Props::Decorator::Rules)
+        params(prop: Symbol, apply_default: T::Props::Private::ApplyDefault, idx: Integer, rules: T.nilable(T::Props::Decorator::Rules))
           .returns(String)
           .checked(:never)
       end
       private_class_method def self.with_default_part(prop, apply_default, idx, rules)
-        present_branch = if (type_name = T::Props::Private::SetterFactory.inline_type_name(rules))
+        present_branch = if rules && (type_name = T::Props::Private::SetterFactory.inline_type_name(rules))
           # A passing `is_a?` lets us skip straight to the ivar write; the
           # failure arm re-runs the exact bound_setter_proc call the
           # non-inlined branch below always makes (covering nil/invalid
@@ -207,9 +216,11 @@ module T::Props
         RUBY
       end
 
-      T::Sig::WithoutRuntime.sig { params(prop: Symbol, idx: Integer, rules: T::Props::Decorator::Rules).returns(String).checked(:never) }
+      T::Sig::WithoutRuntime.sig { params(prop: Symbol, idx: Integer, rules: T.nilable(T::Props::Decorator::Rules)).returns(String).checked(:never) }
       private_class_method def self.constructor_without_default_part(prop, idx, rules)
-        if T::Props::Private::SetterFactory.nilable_write?(rules)
+        if rules.nil?
+          constructor_setter_call(prop, idx)
+        elsif T::Props::Private::SetterFactory.nilable_write?(rules)
           # The bound setter's nil arm (`val.nil?`) is exactly
           # `instance_variable_set(accessor_key, nil)` with no validation and
           # no chance to raise, so an absent key (`hash[prop]` reads as nil)
@@ -224,10 +235,11 @@ module T::Props
             end
           RUBY
         elsif (type_name = T::Props::Private::SetterFactory.inline_type_name(rules))
-          # A passing `is_a?` implies `val` came from the hash (a Simple,
-          # non-nil-write-checked type -- excluding NilClass/FalseClass, see
-          # `inline_type_name` -- can never match a missing key's implicit
-          # `nil`), so `found` can be incremented unconditionally, matching
+          # A passing `is_a?` implies `val` came from the hash: `inline_type_name`
+          # only returns a name for a Simple, non-nil-write-checked type that no
+          # bare `nil` satisfies (it excludes NilClass and its ancestors, plus
+          # FalseClass), so a missing key's implicit `nil` can never match. Thus
+          # `found` can be incremented unconditionally, matching
           # the `val || hash.key?(prop)` bookkeeping below when the call
           # would have succeeded. The failure arm re-runs the exact call
           # (covering both an invalid present value and a genuinely missing
