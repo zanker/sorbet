@@ -208,6 +208,15 @@ module T::Props::Serializable::DecoratorMethods
   WITH_APPLY_COMPANIONS = [:__t_props_generated_with_apply].freeze
   private_constant :WITH_APPLY_COMPANIONS
 
+  # Mirrors SerializerGenerator/DeserializerGenerator/WithGenerator's own
+  # CAN_USE_SYMBOL_NAME gate: Symbol#name (unlike Symbol#to_s) returns the
+  # process-wide interned frozen string, so using it here means
+  # rules[:serialized_form] retains nothing new per prop. Gated to match
+  # those call sites' tested floor rather than the gem's nominal >= 3.0
+  # floor.
+  CAN_USE_SYMBOL_NAME = RUBY_VERSION >= "3.3.0"
+  private_constant :CAN_USE_SYMBOL_NAME
+
   # Heads up!
   #
   # There are already too many ad-hoc options on the prop DSL.
@@ -252,7 +261,7 @@ module T::Props::Serializable::DecoratorMethods
   end
 
   def add_prop_definition(prop, rules)
-    serialized_form = rules.fetch(:name, prop.to_s)
+    serialized_form = rules.fetch(:name, CAN_USE_SYMBOL_NAME ? prop.name : prop.to_s)
     rules[:serialized_form] = serialized_form
     res = super
     prop_by_serialized_forms[serialized_form] = prop
