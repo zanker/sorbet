@@ -85,13 +85,18 @@ module T::Props
         non_nil_type = T::Utils::Nilable.get_underlying_type_object(rules.fetch(:type_object))
         return false unless non_nil_type.is_a?(T::Types::Simple)
 
+        # The defining class's name is identical for every prop on the class and
+        # is nil for anonymous classes, so bail on it before the `prop.to_s`
+        # allocation and raw-type round-trip below: an anonymous class can never
+        # host a `::Name`-referencing ISEQ setter regardless of the prop.
+        klass_name = roundtripping_module_name(klass)
+        return false if klass_name.nil?
+
         prop_s = prop.to_s
         return false unless prop_s.match?(T::Props::Decorator::SAFE_LITERAL_DEF_NAME)
 
         type_name = roundtripping_module_name(non_nil_type.raw_type)
         return false if type_name.nil?
-        klass_name = roundtripping_module_name(klass)
-        return false if klass_name.nil?
 
         # Matches build_setter_proc's branch: an explicit nil default or a prop
         # that needs no nil-write check assigns unconditionally (nilable shape).
