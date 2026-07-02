@@ -802,5 +802,25 @@ class T::Props::Decorator
     decorated_class.plugins << mod
     T::Props::Plugin::Private.apply_class_methods(mod, decorated_class)
     T::Props::Plugin::Private.apply_decorator_methods(mod, self)
+
+    # A plugin's DecoratorMethods may override `prop_get`. Getters that
+    # `define_getter_and_setter` specialized at definition time bypass
+    # `prop_get`, so an `ifunset` prop defined *before* this override was
+    # installed would silently stop honoring it. Re-point those getters back
+    # through `prop_get` (the dispatch they used pre-specialization, and the
+    # same fix `model_inherited` applies for the subclassing case). Props
+    # defined *after* this already detect the override at definition time.
+    if method(:prop_get).owner != T::Props::Decorator
+      d = self
+      T::Configuration.without_ruby_warnings do
+        props.each do |name, rules|
+          next if rules[:without_accessors] || !rules.key?(:ifunset)
+
+          decorated_class.send(:define_method, name) do
+            d.prop_get(self, name, rules)
+          end
+        end
+      end
+    end
   end
 end
