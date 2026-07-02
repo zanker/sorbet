@@ -95,6 +95,12 @@ module T::Types
         # boundlessness, it does not express a type. For example `(nil...nil)` is not a T::Range[NilClass], its a range
         # of unknown types (T::Range[T.untyped]).
         # Similarly, `(nil...1)` is not a `T::Range[T.nilable(Integer)]`, it's a boundless range of Integer.
+        #
+        # A fully-boundless range carries no value to check, so short-circuit before forcing the
+        # element type: `(nil...nil)` must stay valid even when the declared element type would
+        # raise on coercion (e.g. a self-referential T.type_alias), matching the pre-hoist behavior
+        # where `type` was only touched for a non-nil bound.
+        return true if obj.begin.nil? && obj.end.nil?
         raw = element_raw_type
         if raw
           (obj.begin.nil? || obj.begin.is_a?(raw)) && (obj.end.nil? || obj.end.is_a?(raw))
@@ -103,6 +109,11 @@ module T::Types
           (obj.begin.nil? || element_type.recursively_valid?(obj.begin)) && (obj.end.nil? || element_type.recursively_valid?(obj.end))
         end
       when Set
+        # An empty set has no element to check, so short-circuit before forcing the element type:
+        # it must stay valid even when the declared element type would raise on coercion (e.g. a
+        # self-referential T.type_alias), matching the pre-hoist behavior where `type` was only
+        # touched inside the per-element walk.
+        return true if obj.empty?
         raw = element_raw_type
         if raw
           obj.each do |item|
