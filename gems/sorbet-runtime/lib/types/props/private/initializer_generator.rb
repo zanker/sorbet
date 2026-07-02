@@ -42,11 +42,12 @@ module T::Props
           props_without_defaults: T::Hash[Symbol, T::Props::Private::SetterFactory::BoundSetterProc],
           without_defaults_semantics: Symbol,
           stock_decorator_methods: T::Boolean,
+          all_props: T::Hash[Symbol, T::Props::Decorator::Rules],
         )
           .returns(String)
           .checked(:never)
       end
-      def self.generate(cls, props_with_defaults, props_without_defaults, without_defaults_semantics, stock_decorator_methods)
+      def self.generate(cls, props_with_defaults, props_without_defaults, without_defaults_semantics, stock_decorator_methods, all_props)
         safe_names = props_with_defaults.each_key.all? { |p| safe_name?(p) } &&
                      props_without_defaults.each_key.all? { |p| safe_name?(p) }
 
@@ -60,14 +61,14 @@ module T::Props
         props_with_defaults.each_pair do |prop, apply_default|
           idx = data.size
           data << apply_default
-          parts << with_default_part(prop, apply_default, idx)
+          parts << with_default_part(prop, apply_default, idx, all_props.fetch(prop))
         end
 
         props_without_defaults.each_pair do |prop, bound_setter|
           idx = data.size
           data << bound_setter
           parts << if without_defaults_semantics == CONSTRUCTOR
-            constructor_without_default_part(prop, idx)
+            constructor_without_default_part(prop, idx, all_props.fetch(prop))
           else
             weak_without_default_part(prop, idx)
           end
@@ -105,15 +106,37 @@ module T::Props
       end
 
       T::Sig::WithoutRuntime.sig do
-        params(prop: Symbol, apply_default: T::Props::Private::ApplyDefault, idx: Integer)
+        params(prop: Symbol, apply_default: T::Props::Private::ApplyDefault, idx: Integer, rules: T::Props::Decorator::Rules)
           .returns(String)
           .checked(:never)
       end
-      private_class_method def self.with_default_part(prop, apply_default, idx)
-        <<~RUBY
-          if hash.key?(:#{prop})
+      private_class_method def self.with_default_part(prop, apply_default, idx, rules)
+        present_branch = if (type_name = T::Props::Private::SetterFactory.inline_type_name(rules))
+          # A passing `is_a?` lets us skip straight to the ivar write; the
+          # failure arm re-runs the exact bound_setter_proc call the
+          # non-inlined branch below always makes (covering nil/invalid
+          # values), so error class/message and the "still set the ivar even
+          # when the handler doesn't raise" behavior are unchanged.
+          <<~RUBY
+            val = hash[:#{prop}]
+            if val.is_a?(::#{type_name})
+              @#{prop} = val
+              found += 1
+            else
+              data[#{idx}].bound_setter_proc.call(self, val)
+              found += 1
+            end
+          RUBY
+        else
+          <<~RUBY
             data[#{idx}].bound_setter_proc.call(self, hash[:#{prop}])
             found += 1
+          RUBY
+        end
+
+        <<~RUBY
+          if hash.key?(:#{prop})
+            #{present_branch}
           else
             #{default_assignment(prop, apply_default, idx)}
           end
@@ -159,8 +182,14 @@ module T::Props
         RUBY
       end
 
+      # The interpreted-parity setter-call-and-error-handling body, verbatim
+      # regardless of which wrapper (if any) below embeds it: the `rescue`
+      # branch's `hash.key?` re-check is only ever live when this is reached
+      # from a context that hasn't already ruled the key present, so nesting
+      # it inside such a context (see `constructor_without_default_part`)
+      # just makes that check statically-false dead code, not wrong code.
       T::Sig::WithoutRuntime.sig { params(prop: Symbol, idx: Integer).returns(String).checked(:never) }
-      private_class_method def self.constructor_without_default_part(prop, idx)
+      private_class_method def self.constructor_setter_call(prop, idx)
         <<~RUBY
           begin
             val = hash[:#{prop}]
@@ -176,6 +205,46 @@ module T::Props
             end
           end
         RUBY
+      end
+
+      T::Sig::WithoutRuntime.sig { params(prop: Symbol, idx: Integer, rules: T::Props::Decorator::Rules).returns(String).checked(:never) }
+      private_class_method def self.constructor_without_default_part(prop, idx, rules)
+        if T::Props::Private::SetterFactory.nilable_write?(rules)
+          # The bound setter's nil arm (`val.nil?`) is exactly
+          # `instance_variable_set(accessor_key, nil)` with no validation and
+          # no chance to raise, so an absent key (`hash[prop]` reads as nil)
+          # can skip the call entirely. A present key -- even an explicitly
+          # nil value -- still goes through the genuine call below, since a
+          # present non-nil value must still be validated.
+          <<~RUBY
+            if hash.key?(:#{prop})
+              #{constructor_setter_call(prop, idx)}
+            else
+              @#{prop} = nil
+            end
+          RUBY
+        elsif (type_name = T::Props::Private::SetterFactory.inline_type_name(rules))
+          # A passing `is_a?` implies `val` came from the hash (a Simple,
+          # non-nil-write-checked type -- excluding NilClass/FalseClass, see
+          # `inline_type_name` -- can never match a missing key's implicit
+          # `nil`), so `found` can be incremented unconditionally, matching
+          # the `val || hash.key?(prop)` bookkeeping below when the call
+          # would have succeeded. The failure arm re-runs the exact call
+          # (covering both an invalid present value and a genuinely missing
+          # required prop) so error class/message and the
+          # `ArgumentError`-on-missing behavior are unchanged.
+          <<~RUBY
+            val = hash[:#{prop}]
+            if val.is_a?(::#{type_name})
+              @#{prop} = val
+              found += 1
+            else
+              #{constructor_setter_call(prop, idx)}
+            end
+          RUBY
+        else
+          constructor_setter_call(prop, idx)
+        end
       end
     end
   end

@@ -32,13 +32,9 @@ module T::Props
         accessor_key = rules.fetch(:accessor_key)
         validate = rules[:setter_validate]
 
-        # It seems like a bug that this affects the behavior of setters, but
-        # some existing code relies on this behavior
-        has_explicit_nil_default = rules.key?(:default) && rules.fetch(:default).nil?
-
         # Use separate methods in order to ensure that we only close over necessary
         # variables
-        if !T::Props::Utils.need_nil_write_check?(rules) || has_explicit_nil_default
+        if nilable_write?(rules)
           if validate.nil? && non_nil_type.is_a?(T::Types::Simple)
             simple_nilable_proc(prop, accessor_key, non_nil_type.raw_type, klass)
           else
@@ -51,6 +47,48 @@ module T::Props
             non_nil_proc(prop, accessor_key, non_nil_type, klass, validate)
           end
         end
+      end
+
+      # Whether `build_setter_proc` picks the nilable pair
+      # (`simple_nilable_proc`/`nilable_proc`, which write `nil` unconditionally
+      # without validation) rather than the non-nil pair
+      # (`simple_non_nil_proc`/`non_nil_proc`). Exposed so InitializerGenerator
+      # can select matching fast-path shapes for the generated initializer
+      # without duplicating (and risking drift from) this decision.
+      #
+      # It seems like a bug that an explicit `default: nil` affects the
+      # behavior of setters, but some existing code relies on this behavior.
+      sig { params(rules: T::Props::Decorator::Rules).returns(T::Boolean).checked(:never) }
+      def self.nilable_write?(rules)
+        has_explicit_nil_default = rules.key?(:default) && rules.fetch(:default).nil?
+        !T::Props::Utils.need_nil_write_check?(rules) || has_explicit_nil_default
+      end
+
+      # The raw type name for `rules` if its setter shape can be replicated by
+      # a bare `val.is_a?(::Name)` check -- i.e. the same condition
+      # `build_setter_proc` uses to pick `simple_non_nil_proc`/
+      # `simple_nilable_proc` over the `non_nil_proc`/`nilable_proc` fallback
+      # (no custom `setter_validate`, and a `T::Types::Simple` non-nil type) --
+      # and only when the raw type/defining class names round-trip (see
+      # `roundtripping_module_name`) so `::Name` is safe to interpolate as an
+      # absolute reference. Returns nil otherwise.
+      #
+      # `NilClass`/`FalseClass` are excluded: they're the two Ruby-falsy
+      # values, and callers use a passing `is_a?` check as a proxy for "the
+      # hash held this prop" (`nil` can otherwise only come from a missing
+      # key, and `false` needs no such special-casing but is excluded for the
+      # same reasoning to keep this a single simple rule).
+      sig { params(rules: T::Props::Decorator::Rules).returns(T.nilable(String)).checked(:never) }
+      def self.inline_type_name(rules)
+        return nil unless rules[:setter_validate].nil?
+
+        non_nil_type = T::Utils::Nilable.get_underlying_type_object(rules.fetch(:type_object))
+        return nil unless non_nil_type.is_a?(T::Types::Simple)
+
+        raw_type = non_nil_type.raw_type
+        return nil if raw_type == NilClass || raw_type == FalseClass
+
+        roundtripping_module_name(raw_type)
       end
 
       # For the two Simple-type shapes that `build_setter_proc` would otherwise
@@ -100,9 +138,7 @@ module T::Props
 
         # Matches build_setter_proc's branch: an explicit nil default or a prop
         # that needs no nil-write check assigns unconditionally (nilable shape).
-        has_explicit_nil_default = rules.key?(:default) && rules.fetch(:default).nil?
-        nilable = !T::Props::Utils.need_nil_write_check?(rules) || has_explicit_nil_default
-        nil_check = nilable ? "val.nil? || " : ""
+        nil_check = nilable_write?(rules) ? "val.nil? || " : ""
 
         klass.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
           def #{prop_s}=(val)
@@ -120,8 +156,11 @@ module T::Props
       # mangled/shadowed names, and `name`/`to_s` overrides), so it is safe to
       # interpolate as an absolute `::Name` reference. Uses the same mangler as
       # SerdeTransform for parity with `--sorbet-packages` mode.
+      #
+      # Not `private_class_method`: also used by InitializerGenerator to
+      # validate `::Name` references for its inlined `is_a?` checks.
       sig { params(mod: T::Module[T.anything]).returns(T.nilable(String)).checked(:never) }
-      private_class_method def self.roundtripping_module_name(mod)
+      def self.roundtripping_module_name(mod)
         name = T::Configuration.module_name_mangler.call(mod)
         return nil if name.nil?
         begin

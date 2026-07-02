@@ -75,6 +75,7 @@ module T::Props::WeakConstructor::DecoratorMethods
       props_without_defaults || {},
       semantics,
       stock,
+      props,
     )
   end
 
