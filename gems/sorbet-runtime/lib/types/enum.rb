@@ -195,7 +195,7 @@ class T::Enum
 
   T::Sig::WithoutRuntime.sig { returns(String) }
   def inspect
-    "#<#{self.class.name}::#{@const_name || '__UNINITIALIZED__'}>"
+    @inspect_str || "#<#{self.class.name}::#{@const_name || '__UNINITIALIZED__'}>"
   end
 
   T::Sig::WithoutRuntime.sig { params(other: BasicObject).returns(T.nilable(Integer)) }
@@ -312,6 +312,7 @@ class T::Enum
     serialized_val = serialized_val.frozen? ? serialized_val : serialized_val.dup.freeze
     @serialized_val = T.let(serialized_val, T.nilable(SerializedVal))
     @const_name = T.let(nil, T.nilable(Symbol))
+    @inspect_str = T.let(nil, T.nilable(String))
     self.class._register_instance(self)
   end
 
@@ -326,6 +327,11 @@ class T::Enum
   def _bind_name(const_name)
     @const_name = const_name
     @serialized_val = const_to_serialized_val(const_name) if @serialized_val.equal?(UNSET)
+    # Only precompute when the class is named: an anonymous enum class (one not
+    # yet assigned to a constant when `enums do` runs) would bake in a stale
+    # "#<::CONST_NAME>" if it's later assigned a name.
+    class_name = self.class.name
+    @inspect_str = "#<#{class_name}::#{const_name}>".freeze if class_name
     freeze
   end
 
