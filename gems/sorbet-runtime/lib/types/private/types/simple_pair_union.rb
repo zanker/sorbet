@@ -7,6 +7,10 @@
 class T::Private::Types::SimplePairUnion < T::Types::Union
   class DuplicateType < RuntimeError; end
 
+  # Exposed so Base#subtype_of? can fast-path Simple-vs-SimplePairUnion
+  # without going through the generic Union member walk.
+  attr_reader :raw_a, :raw_b
+
   # @param type_a [T::Types::Simple]
   # @param type_b [T::Types::Simple]
   def initialize(type_a, type_b)
