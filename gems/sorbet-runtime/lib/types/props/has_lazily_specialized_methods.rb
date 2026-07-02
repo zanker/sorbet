@@ -74,6 +74,15 @@ module T::Props
         @lazily_defined_methods ||= {}
       end
 
+      # Optional non-generated bodies (plain Ruby procs, not source strings) to
+      # install for a lazily-defined method when evaluation has been disabled,
+      # instead of raising. Registered by callers -- notably object
+      # construction -- that must keep working after disable_lazy_evaluation!.
+      sig { returns(T::Hash[Symbol, T.untyped]).checked(:never) }
+      private def lazily_defined_method_fallbacks
+        @lazily_defined_method_fallbacks ||= {}
+      end
+
       sig { returns(T::Hash[Symbol, T.untyped]).checked(:never) }
       private def lazily_defined_vm_methods
         @lazily_defined_vm_methods ||= {}
@@ -82,7 +91,20 @@ module T::Props
       sig { params(name: Symbol).void }
       private def eval_lazily_defined_method!(name)
         if !HasLazilySpecializedMethods.lazy_evaluation_enabled?
-          raise SourceEvaluationDisabled.new
+          fallback = lazily_defined_method_fallbacks[name]
+          # No source is evaluated here: the fallback is a hand-written proc, so
+          # installing it does not violate the class_eval lockdown that
+          # disable_lazy_evaluation! establishes. It only replaces the
+          # first-use placeholder so callers that require the method to keep
+          # working (object construction) degrade to the interpreted path.
+          raise SourceEvaluationDisabled.new if fallback.nil?
+
+          cls = decorated_class
+          T::Configuration.without_ruby_warnings do
+            cls.send(:define_method, name, &fallback)
+          end
+          cls.send(:private, name)
+          return
         end
 
         blk = lazily_defined_methods[name]
@@ -122,9 +144,10 @@ module T::Props
         lazily_defined_vm_methods.delete(name)
       end
 
-      sig { params(name: Symbol, blk: T.proc.returns(String)).void }
-      private def enqueue_lazy_method_definition!(name, &blk)
+      sig { params(name: Symbol, fallback: T.untyped, blk: T.proc.returns(String)).void }
+      private def enqueue_lazy_method_definition!(name, fallback: nil, &blk)
         methods = lazily_defined_methods
+        lazily_defined_method_fallbacks[name] = fallback if fallback
         if methods.key?(name)
           # The placeholder installed below is already in place (every prop
           # addition lands here, so this is hit from the second prop of a

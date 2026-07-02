@@ -33,9 +33,21 @@ module T::Props::WeakConstructor::DecoratorMethods
   include T::Props::HasLazilySpecializedMethods::DecoratorMethods
   extend T::Sig
 
+  # Hand-written (non-generated) equivalent of the generated initializer's
+  # delegating body. Installed as the fallback when lazy evaluation has been
+  # disabled before this class's initializer was specialized, so construction
+  # never depends on class_eval being available. Reads the props at call time,
+  # so it stays correct as props are added.
+  INTERPRETED_INITIALIZE_FALLBACK = lambda do |hash|
+    decorator = self.class.decorator
+    decorator.construct_props_with_defaults(self, hash) +
+      decorator.construct_props_without_defaults(self, hash)
+  end
+  private_constant :INTERPRETED_INITIALIZE_FALLBACK
+
   def add_prop_definition(prop, rules)
     res = super
-    enqueue_lazy_method_definition!(:__t_props_generated_initialize) { generate_initialize_source }
+    enqueue_lazy_method_definition!(:__t_props_generated_initialize, fallback: INTERPRETED_INITIALIZE_FALLBACK) { generate_initialize_source }
     res
   end
 
