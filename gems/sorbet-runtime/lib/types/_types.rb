@@ -33,7 +33,24 @@ module T
 
   # Shorthand for T.any(type, NilClass)
   def self.nilable(type)
-    T::Types::Union::Private::Pool.union_of_types(T::Utils.coerce(type), T::Utils::Nilable::NIL_TYPE)
+    # Happy paths for the two dominant inputs: a raw Module (the common case,
+    # e.g. `T.nilable(Integer)`) and an already-coerced Simple (e.g. from a
+    # nested `T.nilable` call). Both route through the same pooled/memoized
+    # lookups as the slow path below, just skipping the `T::Utils.coerce`
+    # dispatch and (for Module) the `union_of_types` call. `type_for_module`
+    # returns non-Simple wrappers for ::Array/::Hash/::Set/::Range/
+    # ::Enumerable/::Enumerator (see simple.rb), so those must still flow
+    # through `union_of_types` to preserve `Union.new([t, NIL_TYPE])`.
+    case type
+    when ::Module
+      t = T::Types::Simple::Private::Pool.type_for_module(type)
+      return t.to_nilable if t.is_a?(T::Types::Simple)
+      T::Types::Union::Private::Pool.union_of_types(t, T::Utils::Nilable::NIL_TYPE)
+    when T::Types::Simple
+      type.to_nilable
+    else
+      T::Types::Union::Private::Pool.union_of_types(T::Utils.coerce(type), T::Utils::Nilable::NIL_TYPE)
+    end
   end
 
   # Matches any object. In the static checker, T.untyped allows any
