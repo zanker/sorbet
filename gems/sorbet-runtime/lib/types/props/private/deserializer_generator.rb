@@ -47,31 +47,7 @@ module T::Props
           ivar_name = CAN_USE_SYMBOL_NAME ? key.name : key.to_s
           raise unless ivar_name.start_with?('@') && T::Props::Decorator::SAFE_ACCESSOR_KEY_NAME.match?(ivar_name)
 
-          transformation = SerdeTransform.generate(
-            T::Utils::Nilable.get_underlying_type_object(rules.fetch(:type_object)),
-            SerdeTransform::Mode::DESERIALIZE,
-            'val'
-          )
-          transformed_val = if transformation
-            # Rescuing exactly NoMethodError is intended as a temporary hack
-            # to preserve the semantics from before codegen. More generally
-            # we are inconsistent about typechecking on deser and need to decide
-            # our strategy here.
-            <<~RUBY
-              begin
-                #{transformation}
-              rescue NoMethodError => e
-                raise_deserialization_error(
-                  #{prop.inspect},
-                  val,
-                  e,
-                )
-                val
-              end
-            RUBY
-          else
-            'val'
-          end
+          transformed_val = deserialize_transform(rules.fetch(:type_object), prop)
 
           nil_handler = generate_nil_handler(
             prop: prop,
@@ -109,6 +85,40 @@ module T::Props
         RUBY
       end
 
+      # The per-prop expression that turns a non-nil serialized value bound to
+      # the local `val` into the deserialized prop value. Extracted so the
+      # `with`-copy fast path (T::Props::Private::WithGenerator) reuses byte-for-byte
+      # the same DESERIALIZE transform and NoMethodError-rescue semantics that
+      # `from_hash` applies, rather than re-deriving them.
+      sig { params(type_object: T.untyped, prop: Symbol).returns(String).checked(:never) }
+      def self.deserialize_transform(type_object, prop)
+        transformation = SerdeTransform.generate(
+          T::Utils::Nilable.get_underlying_type_object(type_object),
+          SerdeTransform::Mode::DESERIALIZE,
+          'val'
+        )
+        if transformation
+          # Rescuing exactly NoMethodError is intended as a temporary hack
+          # to preserve the semantics from before codegen. More generally
+          # we are inconsistent about typechecking on deser and need to decide
+          # our strategy here.
+          <<~RUBY
+            begin
+              #{transformation}
+            rescue NoMethodError => e
+              raise_deserialization_error(
+                #{prop.inspect},
+                val,
+                e,
+              )
+              val
+            end
+          RUBY
+        else
+          'val'
+        end
+      end
+
       # This is very similar to what we do in ApplyDefault, but has a few
       # key differences that mean we don't just re-use the code:
       #
@@ -135,7 +145,12 @@ module T::Props
         .returns(String)
         .checked(:never)
       end
-      private_class_method def self.generate_nil_handler(
+      # Public (rather than private_class_method) so the `with`-copy fast path
+      # (T::Props::Private::WithGenerator) can emit the identical nil handling
+      # -- default resurrection, raise_nil_deserialize_error, and
+      # required_prop_missing_from_deserialize bookkeeping -- that `from_hash`
+      # applies for a missing/nil serialized value.
+      def self.generate_nil_handler(
         prop:,
         serialized_form:,
         default:,

@@ -42,11 +42,7 @@ module T::Props
           ivar_name = CAN_USE_SYMBOL_NAME ? key.name : key.to_s
           raise unless ivar_name.start_with?('@') && T::Props::Decorator::SAFE_ACCESSOR_KEY_NAME.match?(ivar_name)
 
-          transformed_val = SerdeTransform.generate(
-            T::Utils::Nilable.get_underlying_type_object(rules.fetch(:type_object)),
-            SerdeTransform::Mode::SERIALIZE,
-            ivar_name
-          ) || ivar_name
+          transformed_val = serialize_transform(rules.fetch(:type_object), ivar_name)
 
           nil_asserter =
             if rules[:fully_optional]
@@ -74,6 +70,21 @@ module T::Props
             h
           end
         RUBY
+      end
+
+      # The per-prop expression that turns a non-nil prop value bound to
+      # `varname` into its serialized form. Extracted so the `with`-copy fast
+      # path (T::Props::Private::WithGenerator) reuses byte-for-byte the same
+      # SERIALIZE transform `serialize` applies. The returned string references
+      # a `strict` binding for nested serializables (matching the generated
+      # `serialize`); the with-copy path always serializes strict=true.
+      sig { params(type_object: T.untyped, varname: String).returns(String).checked(:never) }
+      def self.serialize_transform(type_object, varname)
+        SerdeTransform.generate(
+          T::Utils::Nilable.get_underlying_type_object(type_object),
+          SerdeTransform::Mode::SERIALIZE,
+          varname
+        ) || varname
       end
     end
   end

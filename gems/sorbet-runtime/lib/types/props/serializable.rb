@@ -101,6 +101,13 @@ module T::Props::Serializable
 
   # with() will clone the old object to the new object and merge the specified props to the new object.
   def with(changed_props)
+    __t_props_generated_with(changed_props)
+  end
+
+  private def __t_props_generated_with(changed_props)
+    # No-op default; specialized per-class once props are defined.
+    #
+    # To see the definition for class `Foo`, run `Foo.decorator.send(:generate_with_source)`
     with_existing_hash(changed_props, existing_hash: self.serialize)
   end
 
@@ -178,6 +185,16 @@ end
 module T::Props::Serializable::DecoratorMethods
   include T::Props::HasLazilySpecializedMethods::DecoratorMethods
 
+  # Hand-written (non-generated) equivalent of the generated `with`'s delegating
+  # body. Installed as the fallback when lazy evaluation has been disabled before
+  # this class's `with` was specialized, so `with` keeps working (falling through
+  # to the stock serialize/from_hash round-trip) exactly as it did before it was
+  # routed through the lazily-specialized `__t_props_generated_with`.
+  INTERPRETED_WITH_FALLBACK = lambda do |changed_props|
+    with_existing_hash(changed_props, existing_hash: self.serialize)
+  end
+  private_constant :INTERPRETED_WITH_FALLBACK
+
   # Heads up!
   #
   # There are already too many ad-hoc options on the prop DSL.
@@ -233,6 +250,14 @@ module T::Props::Serializable::DecoratorMethods
       enqueue_lazy_method_definition!(:__t_props_generated_serialize, :generate_serialize_source)
       enqueue_lazy_method_definition!(:__t_props_generated_deserialize, :generate_deserialize_source)
     end
+    # `with`'s copy fast path is generated from the same source machinery
+    # regardless of VM serde mode (its generator emits a delegating body in VM
+    # mode). Two methods are enqueued because the fast `with` dispatches to a
+    # second generated method that runs against the freshly-allocated copy. Only
+    # the entry point needs a disabled-evaluation fallback; the apply half is
+    # only ever reached from an already-specialized fast `with`.
+    enqueue_lazy_method_definition!(:__t_props_generated_with, :generate_with_source, fallback: INTERPRETED_WITH_FALLBACK)
+    enqueue_lazy_method_definition!(:__t_props_generated_with_apply, :generate_with_apply_source)
     maybe_specialize_from_hash
     res
   end
@@ -253,6 +278,8 @@ module T::Props::Serializable::DecoratorMethods
       enqueue_lazy_method_definition!(:__t_props_generated_serialize, :generate_serialize_source)
       enqueue_lazy_method_definition!(:__t_props_generated_deserialize, :generate_deserialize_source)
     end
+    enqueue_lazy_method_definition!(:__t_props_generated_with, :generate_with_source, fallback: INTERPRETED_WITH_FALLBACK)
+    enqueue_lazy_method_definition!(:__t_props_generated_with_apply, :generate_with_apply_source)
     maybe_specialize_from_hash
   end
 
@@ -286,6 +313,14 @@ module T::Props::Serializable::DecoratorMethods
 
   private def generate_serialize_source
     T::Props::Private::SerializerGenerator.generate(props)
+  end
+
+  private def generate_with_source
+    T::Props::Private::WithGenerator.generate_with(self, props, props_with_defaults || {})
+  end
+
+  private def generate_with_apply_source
+    T::Props::Private::WithGenerator.generate_with_apply(self, props, props_with_defaults || {})
   end
 
   private def generate_deserialize_source
