@@ -62,21 +62,6 @@ module T::Types
         return subtype_of_single?(t2)
       end
 
-      # Same rationale as above, specialized for the next-most-common shapes
-      # seen during override validation: a Simple checked against a
-      # T.nilable/T.any pairing (SimplePairUnion), in either direction. Mirrors
-      # the t2.types.any?/t1.types.all? walks below, but reads the two raw
-      # modules directly instead of re-entering subtype_of? per member.
-      if t2.instance_of?(T::Private::Types::SimplePairUnion) && t1.instance_of?(T::Types::Simple)
-        raw = t1.raw_type
-        return raw <= t2.raw_a || raw <= t2.raw_b ? true : false
-      end
-
-      if t1.instance_of?(T::Private::Types::SimplePairUnion) && t2.instance_of?(T::Types::Simple)
-        raw = t2.raw_type
-        return t1.raw_a <= raw && t1.raw_b <= raw ? true : false
-      end
-
       if t2.is_a?(T::Private::Types::TypeAlias)
         t2 = t2.aliased_type
       end
