@@ -276,6 +276,10 @@ class T::Props::Decorator
   SAFE_NAME = T.let(/\A[A-Za-z_][A-Za-z0-9_-]*\z/, Regexp, checked: false)
   # Should be exactly the same as `SAFE_NAME`, but with a leading `@`.
   SAFE_ACCESSOR_KEY_NAME = T.let(/\A@[A-Za-z_][A-Za-z0-9_-]*\z/, Regexp, checked: false)
+  # Stricter than `SAFE_NAME`: excludes the hyphens `SAFE_NAME` allows, since
+  # this is used to gate interpolating a prop name directly into `def` and
+  # `@ivar` syntax (see `define_getter_and_setter`), where a hyphen isn't valid.
+  SAFE_LITERAL_DEF_NAME = T.let(/\A[A-Za-z_][A-Za-z0-9_]*\z/, Regexp, checked: false)
 
   # Used to validate both prop names and serialized forms
   sig { params(name: T.any(Symbol, String)).void.checked(:never) }
@@ -471,10 +475,49 @@ class T::Props::Decorator
 
       end
 
-      if method(:prop_get).owner != T::Props::Decorator || rules.key?(:ifunset)
+      if method(:prop_get).owner != T::Props::Decorator
         d = @class.decorator
         @class.send(:define_method, name) do
           d.prop_get(self, name, rules)
+        end
+      elsif rules.key?(:ifunset)
+        default = rules[:ifunset]
+        if !default
+          # `prop_get` only special-cases a truthy `ifunset`; for `nil`/`false`
+          # it just returns the (possibly-unset, i.e. nil) ivar either way, so
+          # this is byte-identical to the plain `attr_reader` fast path below.
+          @class.send(:attr_reader, name)
+        elsif (default.is_a?(Integer) || default.is_a?(Symbol) || default.is_a?(TrueClass)) &&
+              name.match?(SAFE_LITERAL_DEF_NAME)
+          # These are the types where `T::Props::Utils.deep_clone` is the
+          # identity function *and* `#inspect` round-trips as a literal, so
+          # embedding the literal below reproduces `deep_clone(default)`
+          # exactly, without paying for the call on every read. `__FILE__`/
+          # `__LINE__` keep `source_location` pointing at this file, which
+          # `model_inherited`'s getter-clobber check relies on.
+          @class.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+            def #{name}
+              val = @#{name}
+              if !val.nil?
+                val
+              else
+                #{default.inspect}
+              end
+            end
+          RUBY
+        else
+          # Not safely literalizable (e.g. String, Float, T::Enum, arrays,
+          # hashes): still `deep_clone` on every read, but skip `prop_get`'s
+          # dispatch and its two `rules[...]` hash lookups.
+          key = rules.fetch(:accessor_key)
+          @class.send(:define_method, name) do
+            val = instance_variable_get(key)
+            if !val.nil?
+              val
+            else
+              T::Props::Utils.deep_clone(default)
+            end
+          end
         end
       else
         # Fast path (~30x faster as of Ruby 2.6)
