@@ -469,8 +469,12 @@ class T::Props::Decorator
             d.prop_set(self, name, val, rules)
           end
         else
-          # Fast path (~4x faster as of Ruby 2.6)
-          @class.send(:define_method, "#{name}=", &rules.fetch(:setter_proc))
+          # Fast path (~4x faster as of Ruby 2.6). For Simple-typed props whose
+          # type/class names round-trip, install a specialized ISEQ setter;
+          # otherwise fall back to the closure-based setter proc.
+          unless T::Props::Private::SetterFactory.try_define_setter_method(@class, name, rules)
+            @class.send(:define_method, "#{name}=", &rules.fetch(:setter_proc))
+          end
         end
 
       end

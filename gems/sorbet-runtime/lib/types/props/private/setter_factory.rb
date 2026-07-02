@@ -53,6 +53,79 @@ module T::Props
         end
       end
 
+      # For the two Simple-type shapes that `build_setter_proc` would otherwise
+      # handle with `simple_non_nil_proc`/`simple_nilable_proc`, install a
+      # specialized `name=` method compiled from source (an ISEQ with an
+      # inline-cached `@ivar=` and `is_a?`) instead of `define_method(&proc)`'s
+      # closure-based bmethod. Returns true iff it defined such a method; the
+      # caller falls back to `define_method(&rules[:setter_proc])` otherwise.
+      #
+      # Eligible only when the type validation and assignment are byte-identical
+      # to the two simple procs: `setter_validate` is nil, the non-nil type is a
+      # `T::Types::Simple`, the prop name is a plain identifier, and both the raw
+      # type and defining class have names that round-trip back to the exact same
+      # module (so `::Name` in the source binds to the captured module, matching
+      # the closure). Everything else keeps the proc.
+      #
+      # The source is eval'd with this file's `__FILE__`, mirroring the closures'
+      # `source_location` so `model_inherited`'s setter-clobber check (which
+      # compares against decorator.rb) stays false for these fast setters.
+      sig do
+        params(
+          klass: T.all(T::Module[T.anything], T::Props::ClassMethods),
+          prop: Symbol,
+          rules: T::Hash[Symbol, T.untyped],
+        )
+        .returns(T::Boolean)
+        .checked(:never)
+      end
+      def self.try_define_setter_method(klass, prop, rules)
+        return false unless rules[:setter_validate].nil?
+
+        non_nil_type = T::Utils::Nilable.get_underlying_type_object(rules.fetch(:type_object))
+        return false unless non_nil_type.is_a?(T::Types::Simple)
+
+        prop_s = prop.to_s
+        return false unless prop_s.match?(T::Props::Decorator::SAFE_LITERAL_DEF_NAME)
+
+        type_name = roundtripping_module_name(non_nil_type.raw_type)
+        return false if type_name.nil?
+        klass_name = roundtripping_module_name(klass)
+        return false if klass_name.nil?
+
+        # Matches build_setter_proc's branch: an explicit nil default or a prop
+        # that needs no nil-write check assigns unconditionally (nilable shape).
+        has_explicit_nil_default = rules.key?(:default) && rules.fetch(:default).nil?
+        nilable = !T::Props::Utils.need_nil_write_check?(rules) || has_explicit_nil_default
+        nil_check = nilable ? "val.nil? || " : ""
+
+        klass.class_eval(<<~RUBY, __FILE__, __LINE__ + 1)
+          def #{prop_s}=(val)
+            unless #{nil_check}val.is_a?(::#{type_name})
+              ::T::Props::Private::SetterFactory.raise_pretty_error(::#{klass_name}, :#{prop_s}, ::T::Utils.coerce(::#{type_name}), val)
+            end
+            @#{prop_s} = val
+          end
+        RUBY
+        true
+      end
+
+      # Returns the module's canonical name only if it resolves back to the exact
+      # same module from the top level (guarding against anonymous classes,
+      # mangled/shadowed names, and `name`/`to_s` overrides), so it is safe to
+      # interpolate as an absolute `::Name` reference. Uses the same mangler as
+      # SerdeTransform for parity with `--sorbet-packages` mode.
+      sig { params(mod: T::Module[T.anything]).returns(T.nilable(String)).checked(:never) }
+      private_class_method def self.roundtripping_module_name(mod)
+        name = T::Configuration.module_name_mangler.call(mod)
+        return nil if name.nil?
+        begin
+          Object.const_get(name).equal?(mod) ? name : nil
+        rescue NameError
+          nil
+        end
+      end
+
       sig do
         params(
           prop: Symbol,
