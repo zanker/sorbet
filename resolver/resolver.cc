@@ -3070,14 +3070,31 @@ public:
             ResolveTypeMembersAndFieldsWalk walk;
             ResolveTypeMembersAndFieldsWorkerResult output;
             ast::ParsedFile job;
+            auto computedTreesCount = 0ul;
+            bool cancelled = false;
             for (auto result = inputq->try_pop(job); !result.done(); result = inputq->try_pop(job)) {
                 if (result.gotItem()) {
+                    computedTreesCount++;
+                    // Tree-granular cancellation poll (same idiom as ResolveConstantsWalk). The
+                    // post-walk check below bails before the serial resolution loops, and
+                    // Resolver::run turns the canceled epoch into a cancel return.
+                    if (!cancelled) {
+                        if (computedTreesCount % 250 == 0 && gs.epochManager->wasTypecheckingCanceled()) {
+                            cancelled = true;
+                        }
+                    } else {
+                        continue;
+                    }
                     core::Context ctx(gs, core::Symbols::root(), job.file);
                     ast::TreeWalk::apply(ctx, walk, job.tree);
                     output.files.emplace_back(move(job));
                 }
             }
-            if (!output.files.empty()) {
+            // Weight the push by every popped tree (see resolveSigs' worker for the full rationale):
+            // on cancellation, skipped trees are omitted from `output.files`, so pushing the payload
+            // size would under-count the bounded queue and hang the consumer. Equals
+            // `output.files.size()` on a non-canceled run.
+            if (computedTreesCount > 0) {
                 output.todoAssigns = move(walk.todoAssigns_);
                 output.todoAttachedClassItems = move(walk.todoAttachedClassItems_);
                 output.todoUntypedResultTypes = move(walk.todoUntypedResultTypes_);
@@ -3087,8 +3104,7 @@ public:
                 output.todoResolveSimpleStaticFieldItems = move(walk.todoResolveSimpleStaticFieldItems_);
                 output.todoMethodAliasItems = move(walk.todoMethodAliasItems_);
                 output.todoSealedSubclassItems = move(walk.todoSealedSubclassItems_);
-                auto count = output.files.size();
-                outputq->push(move(output), count);
+                outputq->push(move(output), computedTreesCount);
             }
         });
 
@@ -3128,6 +3144,14 @@ public:
                     combinedTodoSealedSubclassItems.emplace_back(move(threadResult.todoSealedSubclassItems));
                 }
             }
+        }
+
+        // If the slow path was canceled during the parallel walk above, bail before the serial
+        // resolution loops so they never run over a partially-gathered todo set. Resolver::run
+        // re-checks epochManager and returns ParsedFilesOrCancelled::cancel; the result here is
+        // discarded by the UndoState restore. Never fires on the (committed) fast path.
+        if (gs.epochManager->wasTypecheckingCanceled()) {
+            return {move(combinedFiles), {}};
         }
 
         // Put files into a consistent order for subsequent passes.
@@ -4040,8 +4064,22 @@ vector<ast::ParsedFile> resolveSigs(core::GlobalState &gs, vector<ast::ParsedFil
         ResolveSignaturesWalk walk;
         ResolveSignaturesWalk::ResolveSignaturesWalkResult output;
         ast::ParsedFile job;
+        auto computedTreesCount = 0ul;
+        bool cancelled = false;
         for (auto result = inputq->try_pop(job); !result.done(); result = inputq->try_pop(job)) {
             if (result.gotItem()) {
+                computedTreesCount++;
+                // Bound cancellation latency in the last resolver phase: bail the per-tree walk at
+                // tree granularity, mirroring the ResolveConstantsWalk poll above. This only fires on
+                // a canceled slow path, whose GlobalState is discarded wholesale by the UndoState
+                // restore (so a partial gather is safe); it never fires on the committed fast path.
+                if (!cancelled) {
+                    if (computedTreesCount % 250 == 0 && gs.epochManager->wasTypecheckingCanceled()) {
+                        cancelled = true;
+                    }
+                } else {
+                    continue;
+                }
                 core::Context ctx(gs, core::Symbols::root(), job.file);
                 ast::ShallowWalk::apply(ctx, walk, job.tree);
                 if (!walk.signatureJobs.empty() || !walk.multiSignatureJobs.empty()) {
@@ -4051,9 +4089,14 @@ vector<ast::ParsedFile> resolveSigs(core::GlobalState &gs, vector<ast::ParsedFil
                 output.trees.emplace_back(move(job));
             }
         }
-        if (!output.trees.empty()) {
-            auto count = output.trees.size();
-            outputq->push(move(output), count);
+        // Account for EVERY popped tree in the queue weight (which is bounded by the total tree
+        // count), not just the non-skipped payload. On cancellation some trees are skipped and
+        // omitted from `output.trees`; pushing the shorter payload size would leave the consumer's
+        // `elementsLeftToPush` above zero and hang `wait_pop_timed`. Mirrors ResolveConstantsWalk,
+        // which pushes `computedTreesCount`. On a non-canceled run every popped tree is added, so
+        // this equals `output.trees.size()` (no behavior change).
+        if (computedTreesCount > 0) {
+            outputq->push(move(output), computedTreesCount);
         }
     });
 
@@ -4081,7 +4124,16 @@ vector<ast::ParsedFile> resolveSigs(core::GlobalState &gs, vector<ast::ParsedFil
 
     {
         Timer timeit(gs.tracer(), "resolver.resolve_sigs");
+        auto processedFileSigs = 0ul;
         for (auto &file : combinedFileJobs) {
+            processedFileSigs++;
+            // This serial loop enters method-overload / type-parameter / alias symbols and is a
+            // material slice of resolve on sig-heavy code. Poll for cancellation at file granularity
+            // (same idiom as ResolveConstantsWalk); Resolver::run re-checks after this call and
+            // returns ParsedFilesOrCancelled::cancel, so no downstream phase sees the partial result.
+            if (processedFileSigs % 250 == 0 && gs.epochManager->wasTypecheckingCanceled()) {
+                break;
+            }
             for (auto &job : file.sigs) {
                 core::MutableContext ctx(gs, job.owner, file.file);
                 ResolveSignaturesWalk::resolveSignatureJob(ctx, job);
@@ -4156,6 +4208,12 @@ ast::ParsedFilesOrCancelled Resolver::run(core::GlobalState &gs, vector<ast::Par
     }
 
     auto result = resolveSigs(gs, std::move(rtmafResult.trees), workers);
+    if (epochManager.wasTypecheckingCanceled()) {
+        // resolveSigs polls internally and bails early on cancellation; mirror the phase-boundary
+        // checks above so the canceled (and soon-to-be-discarded) result is not carried into
+        // resolvePendingCastItems/typecheck.
+        return ast::ParsedFilesOrCancelled::cancel(move(result), workers);
+    }
     ResolveTypeMembersAndFieldsWalk::resolvePendingCastItems(gs, rtmafResult.todoResolveCastItems);
     sanityCheck(gs, result);
 
