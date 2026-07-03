@@ -189,28 +189,24 @@ module T::Private::Methods::CallValidation
     # This method is called for every `sig`. It's critical to keep it fast and
     # reduce number of allocations that happen here.
 
-    if method_sig.bind
-      message = method_sig.bind&.error_message_for_obj(instance)
-      if message
-        CallValidation.report_error(
-          method_sig,
-          message,
-          'Bind',
-          nil,
-          method_sig.bind,
-          instance
-        )
-      end
+    if method_sig.bind && !method_sig.bind.valid?(instance)
+      CallValidation.report_error(
+        method_sig,
+        method_sig.bind.error_message_for_obj(instance),
+        'Bind',
+        nil,
+        method_sig.bind,
+        instance
+      )
     end
 
     # NOTE: We don't bother validating for missing or extra kwargs;
     # the method call itself will take care of that.
     method_sig.each_args_value_type(args) do |name, arg, type|
-      message = type.error_message_for_obj(arg)
-      if message
+      unless type.valid?(arg)
         CallValidation.report_error(
           method_sig,
-          message,
+          type.error_message_for_obj(arg),
           'Parameter',
           name,
           type,
@@ -246,11 +242,10 @@ module T::Private::Methods::CallValidation
     if method_sig.effective_return_type.is_a?(T::Private::Types::Void)
       T::Private::Types::Void::VOID
     else
-      message = method_sig.effective_return_type.error_message_for_obj(return_value)
-      if message
+      unless method_sig.effective_return_type.valid?(return_value)
         CallValidation.report_error(
           method_sig,
-          message,
+          method_sig.effective_return_type.error_message_for_obj(return_value),
           'Return value',
           nil,
           method_sig.effective_return_type,
@@ -387,28 +382,24 @@ module T::Private::Methods::CallValidation
     # This method is called for every `sig`. It's critical to keep it fast and
     # reduce number of allocations that happen here.
 
-    if method_sig.bind
-      message = method_sig.bind.error_message_for_obj(instance)
-      if message
-        CallValidation.report_error(
-          method_sig,
-          message,
-          'Bind',
-          nil,
-          method_sig.bind,
-          instance
-        )
-      end
+    if method_sig.bind && !method_sig.bind.valid?(instance)
+      CallValidation.report_error(
+        method_sig,
+        method_sig.bind.error_message_for_obj(instance),
+        'Bind',
+        nil,
+        method_sig.bind,
+        instance
+      )
     end
 
     # NOTE: We don't bother validating for missing or extra kwargs;
     # the method call itself will take care of that.
     method_sig.each_args_value_type(args) do |name, arg, type|
-      message = type.error_message_for_obj(arg)
-      if message
+      unless type.valid?(arg)
         CallValidation.report_error(
           method_sig,
-          message,
+          type.error_message_for_obj(arg),
           'Parameter',
           name,
           type,
@@ -424,20 +415,20 @@ module T::Private::Methods::CallValidation
     # save work by simply checking that `blk` is non-nil (if the method allows
     # `nil` for the block, it would not have used this validate_call path).
     unless blk
-      # Have to use `&.` here, because it's technically a public API that
-      # people can _always_ call `validate_call` to validate any signature
-      # (i.e., the faster validators are merely optimizations).
+      # Have to use `&&` on a nil-safe local here, because it's technically a
+      # public API that people can _always_ call `validate_call` to validate any
+      # signature (i.e., the faster validators are merely optimizations).
       # In practice, this only affects the first call to the method (before the
       # optimized validators have a chance to replace the initial, slow
       # wrapper).
-      message = method_sig.block_type&.error_message_for_obj(blk)
-      if message
+      block_type = method_sig.block_type
+      if block_type && !block_type.valid?(blk)
         CallValidation.report_error(
           method_sig,
-          message,
+          block_type.error_message_for_obj(blk),
           'Block parameter',
           method_sig.block_name,
-          method_sig.block_type,
+          block_type,
           blk
         )
       end
@@ -465,11 +456,10 @@ module T::Private::Methods::CallValidation
     if method_sig.effective_return_type.is_a?(T::Private::Types::Void)
       T::Private::Types::Void::VOID
     else
-      message = method_sig.effective_return_type.error_message_for_obj(return_value)
-      if message
+      unless method_sig.effective_return_type.valid?(return_value)
         CallValidation.report_error(
           method_sig,
-          message,
+          method_sig.effective_return_type.error_message_for_obj(return_value),
           'Return value',
           nil,
           method_sig.effective_return_type,
