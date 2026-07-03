@@ -301,6 +301,51 @@ LSPFileUpdates::computeAffectedSet(const core::GlobalState &prevGS, const LSPCon
         }
     }
 
+    // ---- Constant-alias / re-export (dealias) back-edges -------------------------------------
+    // A class alias (`AliasB = A`, a re-exported constant) is a static field whose resultType is an
+    // AliasType — NOT a class edge — so neither the reverse ancestor BFS above nor the one-hop name
+    // fan-out over A's own name reaches a file that references A ONLY through the alias: that file
+    // writes the token `AliasB`, never `A`, and does not subclass A. But the resolver dealiases such
+    // references before applying every name/resolve-phase check (type_syntax.cc: `maybeAliased.
+    // dealias`, e.g. the generic-arity 5045 error), so any resolver-phase property of A propagates
+    // to alias users invisibly. Build a reverse index target-class -> alias name hashes; when a
+    // class in the affected closure is an alias target, fold the alias's own name into the fan-out
+    // so files that reference it through the alias are caught. Alias chains (`C = B = A`) collapse
+    // to their ultimate class target, so every link is indexed under A.
+    //
+    // We deliberately do NOT call Field::dealias here: it emits a diagnostic (and returns untyped)
+    // on a >depthLimit cycle, whereas computeAffectedSet must stay purely read-only on prevGS. The
+    // bounded follow below matches dealiasWithDefault's AliasType walk minus the error emission (a
+    // chain that fails to bottom out at a class within the limit resolves to untyped in the real
+    // resolve, so it can never gain a 5045 and folding it is unnecessary).
+    UnorderedMap<uint32_t, vector<core::WithoutUniqueNameHash>> aliasNamesByTargetClass;
+    auto dealiasToClass = [&prevGS](core::SymbolRef sym) -> core::ClassOrModuleRef {
+        for (int hops = 0; hops < 42; ++hops) {
+            const auto &rt = sym.resultType(prevGS);
+            if (!core::isa_type<core::AliasType>(rt)) {
+                return sym.isClassOrModule() ? sym.asClassOrModuleRef() : core::ClassOrModuleRef();
+            }
+            sym = core::cast_type_nonnull<core::AliasType>(rt).symbol;
+        }
+        return core::ClassOrModuleRef();
+    };
+    const uint32_t nFields = prevGS.fieldsUsed();
+    for (uint32_t i = 1; i < nFields; ++i) {
+        auto field = core::FieldRef(prevGS, i);
+        auto data = field.dataAllowingNone(prevGS);
+        if (!data->flags.isStaticField || !data->isClassAlias() || !data->name.exists()) {
+            continue;
+        }
+        auto target = dealiasToClass(field);
+        if (!target.exists() || target.id() >= nClasses) {
+            continue;
+        }
+        auto nameHash = core::WithoutUniqueNameHash(prevGS, data->name);
+        if (nameHash.isDefined()) {
+            aliasNamesByTargetClass[target.id()].push_back(nameHash);
+        }
+    }
+
     // The fan-out name set: the caller's changed names plus the names of every class in the
     // ancestor closure, so files that merely *use* a subclass (and never name the edited class)
     // are reached by the name fan-out below.
@@ -329,6 +374,15 @@ LSPFileUpdates::computeAffectedSet(const core::GlobalState &prevGS, const LSPCon
             auto nameHash = core::WithoutUniqueNameHash(prevGS, data->name);
             if (nameHash.isDefined()) {
                 fanoutNames.push_back(nameHash);
+            }
+        }
+        // Any alias / re-exported constant whose dealiased target is this class: its name feeds the
+        // fan-out so files that reference the class ONLY through the alias are caught (the
+        // re-exported-constant hole).
+        auto aliasIt = aliasNamesByTargetClass.find(klass.id());
+        if (aliasIt != aliasNamesByTargetClass.end()) {
+            for (const auto &nh : aliasIt->second) {
+                fanoutNames.push_back(nh);
             }
         }
         for (auto child : reverseEdges[klass.id()]) {

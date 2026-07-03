@@ -72,11 +72,13 @@ shared_ptr<LSPConfiguration> makeAffConfig(const options::Options &opts) {
 //   use_b.rb  -> usages {P2B}
 //   use_c.rb  -> usages {P2C}
 //   use_e.rb  -> usages {P2E}
+//   P2AliasA = P2A                      (alias.rb)   a re-exported constant / class alias
+//   use_alias.rb -> usages {P2AliasA}                references P2A ONLY through the alias
 struct Hierarchy {
     unique_ptr<core::GlobalState> gs;
-    core::FileRef fa, fb, fc, fe, fUseB, fUseC, fUseE;
+    core::FileRef fa, fb, fc, fe, fUseB, fUseC, fUseE, fAlias, fUseAlias;
     core::ClassOrModuleRef M, A, B, C, E;
-    core::WithoutUniqueNameHash hA, hB, hC, hE;
+    core::WithoutUniqueNameHash hA, hB, hC, hE, hAliasA;
 };
 
 Hierarchy buildHierarchy() {
@@ -104,6 +106,8 @@ Hierarchy buildHierarchy() {
     h.fUseB = mk("use_b.rb");
     h.fUseC = mk("use_c.rb");
     h.fUseE = mk("use_e.rb");
+    h.fAlias = mk("alias.rb");
+    h.fUseAlias = mk("use_alias.rb");
 
     auto nM = gs.enterNameConstant("P2M");
     auto nA = gs.enterNameConstant("P2A");
@@ -129,6 +133,14 @@ Hierarchy buildHierarchy() {
     h.hC = core::WithoutUniqueNameHash(gs, nC);
     h.hE = core::WithoutUniqueNameHash(gs, nE);
 
+    // P2AliasA = P2A: a re-exported constant, i.e. a static field whose resultType is an AliasType
+    // pointing at P2A (this is how namer represents `AliasA = A`). Its last-component name differs
+    // from P2A, so a file referencing the alias records the P2AliasA name hash, NOT P2A.
+    auto nAliasA = gs.enterNameConstant("P2AliasA");
+    auto aliasA = gs.enterStaticFieldSymbol(core::Loc(h.fAlias, 0, 0), core::Symbols::root(), nAliasA);
+    aliasA.data(gs)->resultType = core::make_type<core::AliasType>(core::SymbolRef(h.A));
+    h.hAliasA = core::WithoutUniqueNameHash(gs, nAliasA);
+
     auto setUsages = [&](core::FileRef fref, vector<core::WithoutUniqueNameHash> names) {
         core::WithoutUniqueNameHash::sortAndDedupe(names);
         auto hash = make_unique<core::FileHash>();
@@ -139,11 +151,15 @@ Hierarchy buildHierarchy() {
     setUsages(h.fUseB, {h.hB});
     setUsages(h.fUseC, {h.hC});
     setUsages(h.fUseE, {h.hE});
+    // use_alias.rb references P2A ONLY through the alias: it records P2AliasA, never P2A. So the
+    // one-hop fan-out over {P2A} misses it; only the reverse-alias index reaches it.
+    setUsages(h.fUseAlias, {h.hAliasA});
     // Definition files mention nothing relevant (isolates the ancestor-closure contribution).
     setUsages(h.fa, {h.hA});
     setUsages(h.fb, {h.hB});
     setUsages(h.fc, {h.hC});
     setUsages(h.fe, {h.hE});
+    setUsages(h.fAlias, {h.hA}); // the alias definition names P2A (the RHS)
 
     return h;
 }
@@ -354,6 +370,32 @@ TEST_CASE("ComputeAffectedSetOneHopMissesSubclassUsers") {
     CHECK_FALSE(contains(result.files, h.fUseC));
     CHECK_FALSE(contains(result.files, h.fb));
     CHECK_FALSE(contains(result.files, h.fc));
+    // The alias-index fold is likewise driven by the visited-class closure: with no roots, the
+    // re-exported-constant user is uncontained. Proves the alias index is load-bearing.
+    CHECK_FALSE(contains(result.files, h.fUseAlias));
+}
+
+// B2 (constant-alias / re-export edge): editing a class must pull in files that reference it ONLY
+// through a re-exported constant (`AliasA = A`), even though those files never write the token `A`
+// and never subclass it. This is the reviewer's re-exported-constant hole: the resolver dealiases
+// the reference before its name/resolve-phase checks (e.g. generic-arity 5045), so a resolver-phase
+// property of A propagates to alias users the plain ancestor/one-hop fan-out cannot reach.
+TEST_CASE("ComputeAffectedSetReachesReExportedConstantUsers") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    // Edit a.rb (defines P2A). changedSymbols = {P2A}; changedNames = {P2A}. use_alias.rb names only
+    // P2AliasA, so neither the one-hop fan-out over {P2A} nor the ancestor BFS (the alias is a static
+    // field, not a class edge) reaches it — only the reverse-alias index does.
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {h.A});
+
+    CHECK_FALSE(result.exceededCap);
+    CHECK(contains(result.files, h.fa));        // seed (edited)
+    CHECK(contains(result.files, h.fUseAlias)); // references P2A only via the alias  <-- the fix
+    // Unrelated subtree still untouched.
+    CHECK_FALSE(contains(result.files, h.fUseE));
+    CHECK_FALSE(contains(result.files, h.fe));
 }
 
 // The hard cap: an affected set larger than k * lspMaxFilesOnFastPath signals the full-slow-path
