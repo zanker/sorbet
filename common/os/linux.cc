@@ -44,7 +44,7 @@ string addr2line(string_view programName, void const *const *addr, int count) {
 string getProgramName() {
     char dest[512] = {}; // explicitly zero out
 
-    if (readlink("/proc/self/exe", dest, PATH_MAX) < 0) {
+    if (readlink("/proc/self/exe", dest, sizeof(dest) - 1) < 0) {
         return "<error>";
     }
 
