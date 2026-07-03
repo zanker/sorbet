@@ -45,7 +45,19 @@ void sendTypecheckInfo(const LSPConfiguration &config, const core::GlobalState &
 
 vector<ast::ParsedFile> sortParsedFiles(const core::GlobalState &gs, ErrorReporter &errorReporter,
                                         vector<ast::ParsedFile> parsedFiles) {
+    // Diagnostics publish per-file as each file finishes typechecking (pipeline.cc), so the head of
+    // this order surfaces first. Files open in the editor are the only ones whose diagnostics the
+    // user can currently see, so prioritize them ahead of the existing recency (epoch) heuristic:
+    // their squiggles/clean-state refresh within milliseconds of resolve finishing instead of
+    // anywhere across the typecheck phase. Two-level key: (isOpenInEditor DESC, epoch DESC). Pure
+    // ordering -- each file is typechecked independently, so contents are unaffected.
     fast_sort(parsedFiles, [&](const auto &lhs, const auto &rhs) -> bool {
+        const bool lhsOpen = lhs.file.data(gs).isOpenInClient();
+        const bool rhsOpen = rhs.file.data(gs).isOpenInClient();
+        if (lhsOpen != rhsOpen) {
+            return lhsOpen;
+        }
+
         auto lhsEpoch = max(errorReporter.lastDiagnosticEpochForFile(lhs.file), lhs.file.data(gs).epoch);
         auto rhsEpoch = max(errorReporter.lastDiagnosticEpochForFile(rhs.file), rhs.file.data(gs).epoch);
 
