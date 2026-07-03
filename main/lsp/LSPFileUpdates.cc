@@ -335,103 +335,58 @@ void collectReferencedClasses(const core::GlobalState &gs, const core::TypePtr &
     }
 }
 
-} // namespace
+// Hop bound for followAliasChain; guards against an AliasType -> static-field -> AliasType cycle.
+constexpr int FOLLOW_ALIAS_MAX_HOPS = 42;
 
-LSPFileUpdates::FastPathFilesToTypecheckResult
-LSPFileUpdates::fastPathFilesToTypecheck(const core::GlobalState &gs, const LSPConfiguration &config,
-                                         const vector<shared_ptr<core::File>> &updatedFiles) {
-    return fastPathFilesToTypecheck(gs, config, updatedFiles, EMPTY_CONST_MAP);
+// Follow an AliasType chain to the first non-AliasType symbol (a class, or a static field for an
+// enum-value / value-constant alias). Returns a non-existent ref on a cycle (hop limit exceeded).
+//
+// We deliberately do NOT call Field::dealias: it emits a diagnostic (and returns untyped) on a
+// >depthLimit cycle, whereas this pass must stay purely read-only on prevGS. The bounded follow
+// matches dealiasWithDefault's AliasType walk minus the error emission (a chain that fails to
+// bottom out within the limit resolves to untyped in the real resolve, so it can never gain a
+// resolve-phase error and mapping it is unnecessary).
+core::SymbolRef followAliasChain(const core::GlobalState &gs, core::SymbolRef sym) {
+    for (int hops = 0; hops < FOLLOW_ALIAS_MAX_HOPS; ++hops) {
+        if (!sym.exists()) {
+            return core::SymbolRef();
+        }
+        const auto &rt = sym.resultType(gs);
+        if (!core::isa_type<core::AliasType>(rt)) {
+            return sym;
+        }
+        sym = core::cast_type_nonnull<core::AliasType>(rt).symbol;
+    }
+    return core::SymbolRef();
 }
 
-LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSet(
-    const core::GlobalState &prevGS, const LSPConfiguration &config, const vector<core::FileRef> &changedFiles,
-    const vector<core::WithoutUniqueNameHash> &changedNames, const vector<core::ClassOrModuleRef> &changedSymbols) {
-    Timer timeit(config.logger, "compute_affected_set");
-    ComputeAffectedSetResult result;
-
-    const size_t cap = AFFECTED_SET_CAP_MULTIPLIER * config.opts.lspMaxFilesOnFastPath;
-
-    // The edited files themselves are always in the affected set.
-    UnorderedSet<core::FileRef> affected;
-    for (auto fref : changedFiles) {
-        if (fref.exists()) {
-            affected.insert(fref);
-        }
-    }
-
-    // ---- Ancestor / mixin back-edges (blocker B2) --------------------------------------------
-    // Build the reverse ancestry graph (parent -> direct children over the superClass edge AND
-    // every mixin edge) and BFS from the shape-changed classes to their transitive subclasses /
-    // mixin-users.
-    //
-    // We intentionally do NOT reuse getSubclassesSlow (lsp_helpers.cc): its memoization is
-    // symbol-id-order dependent (it only recurses through superClass, checking mixins against
-    // already-memoized ids) and so can miss a transitive include-through-a-module chain when the
-    // module's id is greater than the user's. The containment obligation here requires an
-    // order-independent, sound closure, which the explicit reverse-BFS below provides.
-    const uint32_t nClasses = prevGS.classAndModulesUsed();
-    vector<vector<core::ClassOrModuleRef>> reverseEdges(nClasses);
-    for (uint32_t i = 1; i < nClasses; ++i) {
-        auto klass = core::ClassOrModuleRef(prevGS, i);
-        auto data = klass.data(prevGS);
-        auto super = data->superClass();
-        if (super.exists() && super.id() < nClasses) {
-            reverseEdges[super.id()].push_back(klass);
-        }
-        for (auto mixin : data->mixins()) {
-            if (mixin.exists() && mixin.id() < nClasses) {
-                reverseEdges[mixin.id()].push_back(klass);
-            }
-        }
-    }
-
-    // ---- Alias / re-export back-edges (constant, type, and enum-value aliases) ----------------
-    // An alias-like static field references a class WITHOUT the referencing file writing the class's
-    // token — neither the reverse ancestor BFS (a static field is not a class edge) nor the one-hop
-    // fan-out over the class's own name reaches a file that consumes the class ONLY through the
-    // alias. But the resolver dealiases such references before every name/resolve-phase check
-    // (type_syntax.cc: `maybeAliased.dealias`, e.g. the generic-arity 5045 error) and method
-    // dispatch resolves the alias's underlying type, so a resolver/hierarchy property of the target
-    // class propagates to alias users invisibly. Build a reverse index target-class -> alias name
-    // hashes; when a class in the affected closure is an alias target, fold the alias's own name
-    // into the fan-out so files that reference it through the alias are caught. Three alias shapes
-    // are indexed (the class-alias one closed by f4bf73e5d, plus the two below):
-    //   1. Class alias / re-export (`AliasB = A`, static field whose resultType is an AliasType to a
-    //      class): index under the ultimate class target, following chains (`C = B = A`).
-    //   2. Enum-value / value-constant alias (`V = SomeEnum::Value`, AliasType chain bottoming out
-    //      at a static field, e.g. a T::Enum value): index under the class(es) that field's
-    //      resultType represents (the enum's per-value singleton subclass, reached from the enum in
-    //      the ancestor BFS) AND under the field's owning class (the enum itself) — so an
-    //      exhaustive `case` over the enum through value-aliases is caught when the enum gains/loses
-    //      a value.
-    //   3. Type alias (`T = T.type_alias { A }`, isStaticFieldTypeAlias, resultType is the aliased
-    //      type): index under every class the aliased type references. This is the T.type_alias
-    //      analogue of (1) — a mixin/hierarchy change on A must reach files that type `x: T` and
-    //      dispatch on it.
-    //
-    // We deliberately do NOT call Field::dealias here: it emits a diagnostic (and returns untyped)
-    // on a >depthLimit cycle, whereas computeAffectedSet must stay purely read-only on prevGS. The
-    // bounded follow below matches dealiasWithDefault's AliasType walk minus the error emission (a
-    // chain that fails to bottom out within the limit resolves to untyped in the real resolve, so it
-    // can never gain a 5045 and folding it is unnecessary).
+// Reverse-alias index over prevGS: target-class id -> the last-component name hashes of the
+// static-field aliases whose referent depends on that class's resolved shape.
+//
+// A file that references a class ONLY through such an alias writes the alias's token, not the
+// class's, so it is invisible to BOTH the ancestor BFS (a static field is not a class edge) and
+// the one-hop name fan-out. The PROVABLY-COMPLETE-OR-CAP design does not try to fold every alias
+// shape back into the fan-out (that was the whack-a-mole this rewrite abandons); instead the KEYS
+// of this index name the classes whose reverse dependency escapes {name-mention ∪ ancestor
+// closure}, and the callers CAP whenever an affected/mentioned class is one. Three alias shapes
+// are indexed:
+//   1. class alias / re-export (`AliasB = A`, `module M; X = A; end`): a static field whose
+//      resultType is an AliasType; index under the ultimate class target, following chains
+//      (`C = B = A`).
+//   2. enum-value / value-constant alias (`V = SomeEnum::Value`): an AliasType chain bottoming out
+//      at a static field; index under the class(es) that field's resultType represents (the enum's
+//      per-value singleton subclass) AND under the field's owning class (the enum itself).
+//   3. type alias (`T = T.type_alias { A }`, isStaticFieldTypeAlias): resultType is the aliased
+//      type; index under every class the aliased type references.
+// Over-collecting a target is SOUND (a superfluous cap only costs speed); under-collecting would
+// let an alias user slip the cap, so every composite/proxy kind the resultType can hold is walked.
+// The value carried (the alias name hashes) lets `computeAffectedSetForSlowPath` also fold aliases
+// of sealed classes into its cross-file sealed-mention check.
+UnorderedMap<uint32_t, vector<core::WithoutUniqueNameHash>> buildAliasTargetIndex(const core::GlobalState &prevGS) {
     UnorderedMap<uint32_t, vector<core::WithoutUniqueNameHash>> aliasNamesByTargetClass;
-    // Follow an AliasType chain to the first non-AliasType symbol (a class, or a static field for an
-    // enum-value alias). Returns a non-existent ref on a cycle (exceeded hop limit).
-    auto followAliasChain = [&prevGS](core::SymbolRef sym) -> core::SymbolRef {
-        for (int hops = 0; hops < 42; ++hops) {
-            if (!sym.exists()) {
-                return core::SymbolRef();
-            }
-            const auto &rt = sym.resultType(prevGS);
-            if (!core::isa_type<core::AliasType>(rt)) {
-                return sym;
-            }
-            sym = core::cast_type_nonnull<core::AliasType>(rt).symbol;
-        }
-        return core::SymbolRef();
-    };
-    vector<core::ClassOrModuleRef> aliasTargets; // reused scratch
+    const uint32_t nClasses = prevGS.classAndModulesUsed();
     const uint32_t nFields = prevGS.fieldsUsed();
+    vector<core::ClassOrModuleRef> aliasTargets; // reused scratch
     for (uint32_t i = 1; i < nFields; ++i) {
         auto field = core::FieldRef(prevGS, i);
         auto data = field.dataAllowingNone(prevGS);
@@ -446,7 +401,7 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSet(
         aliasTargets.clear();
         if (data->isClassAlias()) {
             // Cases (1) and (2): resultType is an AliasType. Follow the chain to its landing symbol.
-            auto landing = followAliasChain(field);
+            auto landing = followAliasChain(prevGS, field);
             if (landing.exists()) {
                 if (landing.isClassOrModule()) {
                     aliasTargets.push_back(landing.asClassOrModuleRef()); // (1) class alias
@@ -474,10 +429,148 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSet(
             }
         }
     }
+    return aliasNamesByTargetClass;
+}
 
-    // The fan-out name set: the caller's changed names plus the names of every class in the
-    // ancestor closure, so files that merely *use* a subclass (and never name the edited class)
-    // are reached by the name fan-out below.
+// A "dangling binder" is a prevGS construct whose resolution can FLIP when a definition-changing
+// edit adds or reopens a class: (a) a class with an unresolved superclass or mixin (the
+// StubSuperClass / StubMixin / StubModule sentinels the resolver leaves for an unresolvable
+// ancestor), or (b) a static-field class-alias / type-alias whose target dealiases to the
+// unresolved-constant stub (StubModule).
+//
+// Why this must CAP (the eighth hole, found by adversarial probing): the binding edge (binder ->
+// the newly-added class) does NOT exist in prevGS, so neither the reverse-ancestry closure nor the
+// alias index — both built on prevGS — can traverse it. A file that references the binder
+// INDIRECTLY (names the dangling subclass or alias, never the newly-bound class) is therefore NOT
+// in {name-mention ∪ ancestor closure}, yet its name/resolve diagnostics change (e.g. a dangling
+// `Alias = C` binding to a newly-added generic `C` makes `x: Alias` gain the 5045
+// generic-without-type-args error). We cannot bound that indirection from prevGS, so we cap. This
+// is intentionally a WORKSPACE-level guard (any dangling binder -> cap every definition-changing
+// edit): in a workspace with no unresolved-ancestor/alias errors it never fires, and the canonical
+// safe edit (a fresh leaf referenced DIRECTLY, whose only dangling references are ordinary
+// expression sends, not ancestors/aliases) has no dangling binder and stays bounded. Precise
+// name-matched dangling resolution would need a persisted reverse-dependency graph (Phase 4).
+bool hasDanglingBinder(const core::GlobalState &prevGS) {
+    const uint32_t nClasses = prevGS.classAndModulesUsed();
+    for (uint32_t i = 1; i < nClasses; ++i) {
+        auto klass = core::ClassOrModuleRef(prevGS, i);
+        auto data = klass.data(prevGS);
+        // An unresolved ancestor is left as one of the stub sentinels (StubSuperClass/StubMixin for
+        // an unresolvable super/include, or the generic StubModule for an unresolvable constant).
+        auto super = data->superClass();
+        if (super == core::Symbols::StubSuperClass() || super == core::Symbols::StubModule()) {
+            return true;
+        }
+        for (auto mixin : data->mixins()) {
+            if (mixin == core::Symbols::StubMixin() || mixin == core::Symbols::StubModule()) {
+                return true;
+            }
+        }
+    }
+    const uint32_t nFields = prevGS.fieldsUsed();
+    vector<core::ClassOrModuleRef> refs; // reused scratch
+    for (uint32_t i = 1; i < nFields; ++i) {
+        auto field = core::FieldRef(prevGS, i);
+        auto fdata = field.dataAllowingNone(prevGS);
+        if (!fdata->flags.isStaticField) {
+            continue;
+        }
+        if (fdata->isClassAlias()) {
+            auto landing = followAliasChain(prevGS, field);
+            if (landing.isClassOrModule() && landing.asClassOrModuleRef() == core::Symbols::StubModule()) {
+                return true;
+            }
+        } else if (fdata->flags.isStaticFieldTypeAlias) {
+            refs.clear();
+            collectReferencedClasses(prevGS, fdata->resultType, refs, COLLECT_CLASSES_MAX_DEPTH);
+            for (auto r : refs) {
+                if (r == core::Symbols::StubModule()) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+LSPFileUpdates::FastPathFilesToTypecheckResult
+LSPFileUpdates::fastPathFilesToTypecheck(const core::GlobalState &gs, const LSPConfiguration &config,
+                                         const vector<shared_ptr<core::File>> &updatedFiles) {
+    return fastPathFilesToTypecheck(gs, config, updatedFiles, EMPTY_CONST_MAP);
+}
+
+LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSet(
+    const core::GlobalState &prevGS, const LSPConfiguration &config, const vector<core::FileRef> &changedFiles,
+    const vector<core::WithoutUniqueNameHash> &changedNames, const vector<core::ClassOrModuleRef> &changedSymbols) {
+    Timer timeit(config.logger, "compute_affected_set");
+    ComputeAffectedSetResult result;
+
+    const size_t cap = AFFECTED_SET_CAP_MULTIPLIER * config.opts.lspMaxFilesOnFastPath;
+
+    // The edited files themselves are always in the affected set.
+    UnorderedSet<core::FileRef> affected;
+    for (auto fref : changedFiles) {
+        if (fref.exists()) {
+            affected.insert(fref);
+        }
+    }
+
+    auto finalize = [&result](UnorderedSet<core::FileRef> &affected) {
+        result.files.assign(affected.begin(), affected.end());
+        fast_sort(result.files);
+    };
+
+    // ---- CAP TRIGGER (H3): dangling binder in the workspace ----------------------------------
+    // If any unresolved ancestor/alias exists in prevGS, a definition-changing edit may newly bind
+    // it to an added/reopened class along an edge that does not exist in prevGS (so the closure and
+    // alias index cannot see it), flipping resolution in files that reference the binder only
+    // indirectly. We cannot bound that, so cap. (No-op in a workspace with no such errors.)
+    if (hasDanglingBinder(prevGS)) {
+        result.exceededCap = true;
+        finalize(affected);
+        return result;
+    }
+
+    // ---- Ancestor / mixin back-edges (the sound closure that ENLARGES the safe class) ---------
+    // Build the reverse ancestry graph (parent -> direct children over the superClass edge AND
+    // every mixin edge) so a BFS from the shape-changed classes reaches their transitive
+    // subclasses / mixin-users. Pulling in those files (and folding their names into the one-hop
+    // fan-out) is what makes a plain subclass-add/reopen provably complete without indirection.
+    //
+    // We intentionally do NOT reuse getSubclassesSlow (lsp_helpers.cc): its memoization is
+    // symbol-id-order dependent (it only recurses through superClass, checking mixins against
+    // already-memoized ids) and so can miss a transitive include-through-a-module chain when the
+    // module's id is greater than the user's. The completeness obligation here requires an
+    // order-independent, sound closure, which the explicit reverse-BFS below provides.
+    const uint32_t nClasses = prevGS.classAndModulesUsed();
+    vector<vector<core::ClassOrModuleRef>> reverseEdges(nClasses);
+    for (uint32_t i = 1; i < nClasses; ++i) {
+        auto klass = core::ClassOrModuleRef(prevGS, i);
+        auto data = klass.data(prevGS);
+        auto super = data->superClass();
+        if (super.exists() && super.id() < nClasses) {
+            reverseEdges[super.id()].push_back(klass);
+        }
+        for (auto mixin : data->mixins()) {
+            if (mixin.exists() && mixin.id() < nClasses) {
+                reverseEdges[mixin.id()].push_back(klass);
+            }
+        }
+    }
+
+    // ---- Reverse-alias index (the CAP DETECTOR H1, not a fold) --------------------------------
+    // The KEYS name the classes whose reverse dependency escapes {name-mention ∪ ancestor closure}
+    // because some file references them ONLY through a static-field alias's token. We do not fold
+    // (that was the whack-a-mole this rewrite abandons); instead, when the affected closure touches
+    // an alias target, we cannot prove the bounded set complete, so we CAP.
+    const auto aliasNamesByTargetClass = buildAliasTargetIndex(prevGS);
+
+    // ---- Ancestor/subclass closure BFS from the changed classes -------------------------------
+    // The fan-out name set = the caller's changed names plus the names of every class in the
+    // closure, so files that merely *use* a subclass (and never name the edited class) are reached
+    // by the name fan-out below.
     vector<core::WithoutUniqueNameHash> fanoutNames = changedNames;
 
     vector<bool> visited(nClasses, false);
@@ -488,6 +581,7 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSet(
             worklist.push_back(root);
         }
     }
+    bool aliasIndirection = false;
     while (!worklist.empty()) {
         auto klass = worklist.back();
         worklist.pop_back();
@@ -505,14 +599,11 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSet(
                 fanoutNames.push_back(nameHash);
             }
         }
-        // Any alias / re-exported constant whose dealiased target is this class: its name feeds the
-        // fan-out so files that reference the class ONLY through the alias are caught (the
-        // re-exported-constant hole).
-        auto aliasIt = aliasNamesByTargetClass.find(klass.id());
-        if (aliasIt != aliasNamesByTargetClass.end()) {
-            for (const auto &nh : aliasIt->second) {
-                fanoutNames.push_back(nh);
-            }
+        // CAP TRIGGER (H1): this changed/closure class is the target of some static-field alias, so
+        // a file may depend on its resolved shape while naming only the alias — outside the
+        // {name-mention ∪ ancestor-closure} fan-out. The bounded set cannot be proven complete.
+        if (aliasNamesByTargetClass.contains(klass.id())) {
+            aliasIndirection = true;
         }
         for (auto child : reverseEdges[klass.id()]) {
             if (!visited[child.id()]) {
@@ -522,10 +613,12 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSet(
         }
     }
 
-    auto finalize = [&result](UnorderedSet<core::FileRef> &affected) {
-        result.files.assign(affected.begin(), affected.end());
-        fast_sort(result.files);
-    };
+    // H1: any alias indirection into the affected closure -> fall back to the full slow path.
+    if (aliasIndirection) {
+        result.exceededCap = true;
+        finalize(affected);
+        return result;
+    }
 
     // The ancestor closure alone can already exceed the cap (e.g. a deep/wide subclass tree); a
     // caller reusing the prior resolved table must then take the full slow path.
@@ -620,6 +713,84 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSetForSl
     }
     core::WithoutUniqueNameHash::sortAndDedupe(changedNames);
 
+    // ---- CAP TRIGGER (H2): sealed-subclass exhaustiveness across files ------------------------
+    // A sealed class's exhaustiveness diagnostics depend on its COMPLETE subclass set — a non-local
+    // property. Adding/removing a subclass of a sealed class S changes the diagnostics of every file
+    // that exhaustively matches on S; such a matcher names S (never the new subclass), so the
+    // {name-mention ∪ ancestor-closure} fan-out reaches it ONLY IF S is itself in the fan-out. S is
+    // in the fan-out iff S is defined in an edited file (then S is a fan-out root, so matchers naming
+    // S are reached — and matchers naming S through an alias are caught by the alias cap H1). If S is
+    // defined ENTIRELY OUTSIDE the edited files (the cross-file subclass-add hole — the newhole
+    // sealed_crossfile corpus) then S is not in the fan-out and we CAP.
+    //
+    // To change S's subclass set an edited file must name S or an alias of S; so we cap when any
+    // edited file's (old ∪ new) source-name usages mention a sealed class — or an alias of one — not
+    // itself defined in an edited file. Old usages catch subclass removal; new usages catch addition.
+    // "Defined in an edited file" is computed by loc scan, INDEPENDENTLY of the
+    // SORBET_LSP_AFFECTED_SET_NO_ANCESTOR test hook (which zeroes only the ancestor roots), so the
+    // same-file sealed cases (correctly contained via the closure) still BITE with the closure off.
+    {
+        const uint32_t nClasses = prevGS.classAndModulesUsed();
+        const auto aliasNamesByTargetClass = buildAliasTargetIndex(prevGS);
+        UnorderedSet<core::WithoutUniqueNameHash> sealedMentionNames;
+        for (uint32_t i = 1; i < nClasses; ++i) {
+            auto klass = core::ClassOrModuleRef(prevGS, i);
+            auto data = klass.data(prevGS);
+            if (!data->flags.isSealed) {
+                continue;
+            }
+            bool definedInEdit = false;
+            for (auto loc : data->locs()) {
+                if (changedFileSet.contains(loc.file())) {
+                    definedInEdit = true;
+                    break;
+                }
+            }
+            if (definedInEdit) {
+                continue; // S is a fan-out root -> its matchers are reached (or alias-capped by H1).
+            }
+            if (data->name.exists()) {
+                auto nh = core::WithoutUniqueNameHash(prevGS, data->name);
+                if (nh.isDefined()) {
+                    sealedMentionNames.insert(nh);
+                }
+            }
+            // An `include SAlias` / `X < SAlias` reaches S through an alias's token, not S's own —
+            // fold the alias names of sealed targets too so that path is caught.
+            auto aliasIt = aliasNamesByTargetClass.find(klass.id());
+            if (aliasIt != aliasNamesByTargetClass.end()) {
+                for (const auto &nh : aliasIt->second) {
+                    sealedMentionNames.insert(nh);
+                }
+            }
+        }
+        if (!sealedMentionNames.empty()) {
+            auto mentionsSealed = [&sealedMentionNames](const shared_ptr<const core::FileHash> &h) {
+                if (h == nullptr) {
+                    return false;
+                }
+                for (const auto &nh : h->usages.nameHashes) {
+                    if (sealedMentionNames.contains(nh)) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            for (size_t idx = 0; idx < updates.updatedFileRefs.size(); ++idx) {
+                auto fref = updates.updatedFileRefs[idx];
+                const auto &newFile = updates.updatedFiles[idx];
+                if (!fref.exists()) {
+                    continue;
+                }
+                if (mentionsSealed(fref.data(prevGS).getFileHash()) ||
+                    (newFile != nullptr && mentionsSealed(newFile->getFileHash()))) {
+                    result.exceededCap = true;
+                    return result;
+                }
+            }
+        }
+    }
+
     // changedSymbols: every class/module with a definition loc in an edited file. This is a sound
     // over-approximation of "the classes whose shape changed" — on the slow path we know a file's
     // hierarchyHash changed but not which class, so every class it defines is a candidate root.
@@ -634,9 +805,10 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSetForSl
     // it — e.g. `class RT_A` first defined in def_a1.rb and reopened in the edited def_a2.rb to add
     // a type_member. Such a class is not found by the loc scan (its prevGS locs predate the edit),
     // but its name+shape enters changedNames via the retypecheckableSymbolHashes symmetric
-    // difference, so we root it by name. Rooting it makes the ancestor BFS and the alias-index fold
-    // fire for it (its subclasses / re-exports are otherwise silently missed). Over-rooting (a
-    // class that merely shares a name with a changed method/field) is a sound over-approximation.
+    // difference, so we root it by name. Rooting it makes the ancestor BFS and the alias cap H1
+    // fire for it (its subclasses drive the closure; a re-export of it would otherwise silently
+    // dodge the cap). Over-rooting (a class that merely shares a name with a changed method/field)
+    // is a sound over-approximation.
     vector<core::ClassOrModuleRef> changedSymbols;
     const char *noAncestor = std::getenv("SORBET_LSP_AFFECTED_SET_NO_ANCESTOR");
     if (noAncestor == nullptr || noAncestor[0] == '\0') {

@@ -84,6 +84,24 @@ struct Hierarchy {
     core::FileRef fTAlias, fUseTAlias, fEnum, fEnumAlias, fUseEnumAlias;
     core::ClassOrModuleRef M, A, B, C, E, Enum, Val;
     core::WithoutUniqueNameHash hA, hB, hC, hE, hAliasA, hEnum, hTypeAlias, hValAlias;
+
+    // A CLEAN subtree with NO alias / sealed indirection — the SAFE class. Editing SafeA is provably
+    // complete via {name-mention ∪ ancestor closure}, so it must NOT cap:
+    //   module P2SafeM; class P2SafeA < Object; include P2SafeM   (fSafeMod, fSafeA)
+    //   class P2SafeB < P2SafeA (fSafeB); class P2SafeC < P2SafeB (fSafeC)
+    //   use_safe_b.rb -> {P2SafeB};  use_safe_c.rb -> {P2SafeC}   (never name P2SafeA)
+    core::FileRef fSafeMod, fSafeA, fSafeB, fSafeC, fUseSafeB, fUseSafeC;
+    core::ClassOrModuleRef SafeM, SafeA, SafeB, SafeC;
+    core::WithoutUniqueNameHash hSafeA, hSafeB, hSafeC;
+
+    // A sealed class defined ENTIRELY in one file, plus a matcher that names it and a SEPARATE file
+    // that (post-edit) adds a subclass of it — the newhole `sealed_crossfile` shape:
+    //   module SEAL_Base; sealed!; class SEAL_A/SEAL_B include SEAL_Base   (fSealBase)
+    //   seal_matcher.rb -> names SEAL_Base (exhaustive match)
+    //   seal_sub.rb -> in prevGS defines only SEAL_Filler; the edit adds `class SEAL_C include SEAL_Base`
+    core::FileRef fSealBase, fSealMatcher, fSealSub;
+    core::ClassOrModuleRef SealBase, SealA, SealB, SealFiller;
+    core::WithoutUniqueNameHash hSealBase, hSealFiller;
 };
 
 Hierarchy buildHierarchy() {
@@ -209,7 +227,103 @@ Hierarchy buildHierarchy() {
     setUsages(h.fEnum, {h.hEnum});
     setUsages(h.fEnumAlias, {h.hEnum}); // the value-alias body names P2Enum (P2Enum::Val)
 
+    // ---- CLEAN subtree (no alias, no sealed): the SAFE class ----------------------------------
+    h.fSafeMod = mk("safe_mod.rb");
+    h.fSafeA = mk("safe_a.rb");
+    h.fSafeB = mk("safe_b.rb");
+    h.fSafeC = mk("safe_c.rb");
+    h.fUseSafeB = mk("use_safe_b.rb");
+    h.fUseSafeC = mk("use_safe_c.rb");
+    auto nSafeM = gs.enterNameConstant("P2SafeM");
+    auto nSafeA = gs.enterNameConstant("P2SafeA");
+    auto nSafeB = gs.enterNameConstant("P2SafeB");
+    auto nSafeC = gs.enterNameConstant("P2SafeC");
+    h.SafeM = gs.enterClassSymbol(core::Loc(h.fSafeMod, 0, 0), core::Symbols::root(), nSafeM);
+    h.SafeA = gs.enterClassSymbol(core::Loc(h.fSafeA, 0, 0), core::Symbols::root(), nSafeA);
+    h.SafeB = gs.enterClassSymbol(core::Loc(h.fSafeB, 0, 0), core::Symbols::root(), nSafeB);
+    h.SafeC = gs.enterClassSymbol(core::Loc(h.fSafeC, 0, 0), core::Symbols::root(), nSafeC);
+    h.SafeM.data(gs)->setSuperClass(core::Symbols::Module());
+    h.SafeA.data(gs)->setSuperClass(core::Symbols::Object());
+    h.SafeA.data(gs)->mixins().emplace_back(h.SafeM); // include P2SafeM
+    h.SafeB.data(gs)->setSuperClass(h.SafeA);
+    h.SafeC.data(gs)->setSuperClass(h.SafeB);
+    h.hSafeA = core::WithoutUniqueNameHash(gs, nSafeA);
+    h.hSafeB = core::WithoutUniqueNameHash(gs, nSafeB);
+    h.hSafeC = core::WithoutUniqueNameHash(gs, nSafeC);
+    setUsages(h.fUseSafeB, {h.hSafeB});
+    setUsages(h.fUseSafeC, {h.hSafeC});
+    setUsages(h.fSafeMod, {});
+    setUsages(h.fSafeA, {h.hSafeA});
+    setUsages(h.fSafeB, {h.hSafeB});
+    setUsages(h.fSafeC, {h.hSafeC});
+
+    // ---- Sealed cross-file fixture (the newhole `sealed_crossfile` shape) ----------------------
+    h.fSealBase = mk("seal_base.rb");
+    h.fSealMatcher = mk("seal_matcher.rb");
+    h.fSealSub = mk("seal_sub.rb");
+    auto nSealBase = gs.enterNameConstant("SEAL_Base");
+    auto nSealA = gs.enterNameConstant("SEAL_A");
+    auto nSealB = gs.enterNameConstant("SEAL_B");
+    auto nSealFiller = gs.enterNameConstant("SEAL_Filler");
+    h.SealBase = gs.enterClassSymbol(core::Loc(h.fSealBase, 0, 0), core::Symbols::root(), nSealBase);
+    h.SealA = gs.enterClassSymbol(core::Loc(h.fSealBase, 0, 0), core::Symbols::root(), nSealA);
+    h.SealB = gs.enterClassSymbol(core::Loc(h.fSealBase, 0, 0), core::Symbols::root(), nSealB);
+    h.SealFiller = gs.enterClassSymbol(core::Loc(h.fSealSub, 0, 0), core::Symbols::root(), nSealFiller);
+    h.SealBase.data(gs)->setSuperClass(core::Symbols::Module());
+    h.SealBase.data(gs)->flags.isSealed = true; // module SEAL_Base; sealed!
+    h.SealA.data(gs)->setSuperClass(core::Symbols::Object());
+    h.SealA.data(gs)->mixins().emplace_back(h.SealBase); // include SEAL_Base
+    h.SealB.data(gs)->setSuperClass(core::Symbols::Object());
+    h.SealB.data(gs)->mixins().emplace_back(h.SealBase);
+    h.SealFiller.data(gs)->setSuperClass(core::Symbols::Object());
+    h.hSealBase = core::WithoutUniqueNameHash(gs, nSealBase);
+    h.hSealFiller = core::WithoutUniqueNameHash(gs, nSealFiller);
+    setUsages(h.fSealBase, {h.hSealBase});
+    setUsages(h.fSealMatcher, {h.hSealBase}); // the exhaustive matcher names SEAL_Base
+    setUsages(h.fSealSub, {h.hSealFiller});   // prevGS seal_sub.rb mentions only its filler
+
     return h;
+}
+
+// A minimal GlobalState with a DANGLING binder: class DNG_Sub whose superclass is the unresolved
+// StubSuperClass sentinel — exactly what the resolver leaves for `class DNG_Sub < Undefined`. Kept
+// separate from buildHierarchy() so the workspace-level H3 guard does not cap the other fixtures.
+struct DanglingGs {
+    unique_ptr<core::GlobalState> gs;
+    core::FileRef fSub, fUse;
+    core::WithoutUniqueNameHash hSub;
+};
+
+DanglingGs buildDanglingGs() {
+    DanglingGs d;
+    auto errorQueue = make_shared<core::ErrorQueue>(*affLogger, *affLogger, make_shared<core::NullFlusher>());
+    d.gs = make_unique<core::GlobalState>(errorQueue);
+    unique_ptr<const OwnedKeyValueStore> kvstore;
+    options::Options opts;
+    payload::createInitialGlobalState(*d.gs, opts, kvstore);
+    auto &gs = *d.gs;
+
+    core::UnfreezeFileTable fileTable(gs);
+    core::UnfreezeNameTable nameTable(gs);
+    core::UnfreezeSymbolTable symbolTable(gs);
+
+    d.fSub = gs.enterFile(make_shared<core::File>("dng_sub.rb", "", core::File::Type::Normal));
+    d.fUse = gs.enterFile(make_shared<core::File>("dng_use.rb", "", core::File::Type::Normal));
+    auto nSub = gs.enterNameConstant("DNG_Sub");
+    auto sub = gs.enterClassSymbol(core::Loc(d.fSub, 0, 0), core::Symbols::root(), nSub);
+    sub.data(gs)->setSuperClass(core::Symbols::StubSuperClass()); // dangling: `class DNG_Sub < Undefined`
+    d.hSub = core::WithoutUniqueNameHash(gs, nSub);
+
+    auto setUsages = [&](core::FileRef fref, vector<core::WithoutUniqueNameHash> names) {
+        core::WithoutUniqueNameHash::sortAndDedupe(names);
+        auto hash = make_unique<core::FileHash>();
+        hash->localSymbolTableHashes.hierarchyHash = 1;
+        hash->usages.nameHashes = move(names);
+        fref.data(gs).setFileHash(move(hash));
+    };
+    setUsages(d.fSub, {d.hSub});
+    setUsages(d.fUse, {d.hSub});
+    return d;
 }
 
 bool contains(const vector<core::FileRef> &files, core::FileRef f) {
@@ -358,141 +472,216 @@ TEST_CASE("MergeOlderPreemptionExpected") {
     CHECK_EQ(7, newUpdates.preemptionsExpected);
 }
 
-// ---- Phase 2 (dossier 01, §6/§8, blockers B2/B3): computeAffectedSet ---------------------------
+// ---- Phase 2 (dossier 01, §6/§8): computeAffectedSet — PROVABLY-COMPLETE-OR-CAP ---------------
+//
+// The redesign's contract: for a definition-changing edit, computeAffectedSet returns EITHER a
+// bounded set (exceededCap==false) provably ⊇ every file whose name/resolve diagnostics change, OR
+// exceededCap==true (caller falls back to the full slow path). Never a confident-but-incomplete
+// bounded set. The tests below assert, per edit class, that it is either CONTAINED or CAPPED — and
+// prove each cap trigger BITES (a false cap only costs speed, but a missing cap costs correctness).
 
-// B2: editing a class must pull in files that USE its (transitive) subclasses, even though those
-// files never name the edited class. This is the ancestor/mixin back-edge the one-hop fan-out lacks.
-TEST_CASE("ComputeAffectedSetAncestorClosureReachesSubclassUsers") {
+// SAFE CLASS: editing a class with NO alias/sealed indirection must stay BOUNDED and reach files
+// that USE its (transitive) subclasses, even though those files never name the edited class. This
+// is the ancestor/mixin back-edge that ENLARGES the safe class beyond a bare one-hop fan-out.
+TEST_CASE("ComputeAffectedSetSafeAncestorClosureNotCapped") {
     auto h = buildHierarchy();
-    auto opts = makeAffOpts(); // cap = 2 * 100 -> no cap here
+    auto opts = makeAffOpts(); // cap = 2 * 100 -> no size cap here
     auto config = makeAffConfig(opts);
 
-    // Edit a.rb (defines P2A). changedSymbols = {P2A}; changedNames = {P2A} (as the slow path glue
-    // would derive). No file's usages contain P2A, so the one-hop fan-out alone reaches nobody.
-    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {h.A});
+    // Edit safe_a.rb (defines P2SafeA — no alias, not sealed). changedSymbols = {P2SafeA};
+    // changedNames = {P2SafeA}. No file's usages contain P2SafeA, so the one-hop fan-out alone
+    // reaches nobody; the ancestor closure is what makes this provably complete.
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fSafeA}, {h.hSafeA}, {h.SafeA});
 
-    CHECK_FALSE(result.exceededCap);
-    // The edited file, the files defining the transitive subclasses, and the files that USE those
-    // subclasses (by name only) are all present.
-    CHECK(contains(result.files, h.fa));    // seed (edited)
-    CHECK(contains(result.files, h.fb));    // defines P2B < P2A
-    CHECK(contains(result.files, h.fc));    // defines P2C < P2B
-    CHECK(contains(result.files, h.fUseB)); // uses P2B (never names P2A)  <-- the B2 win
-    CHECK(contains(result.files, h.fUseC)); // uses P2C (never names P2A)  <-- the B2 win
-    // Unrelated subtree is untouched.
-    CHECK_FALSE(contains(result.files, h.fe));
+    CHECK_FALSE(result.exceededCap);            // <-- the SAFE class stays bounded (the win)
+    CHECK(contains(result.files, h.fSafeA));    // seed (edited)
+    CHECK(contains(result.files, h.fSafeB));    // defines P2SafeB < P2SafeA
+    CHECK(contains(result.files, h.fSafeC));    // defines P2SafeC < P2SafeB
+    CHECK(contains(result.files, h.fUseSafeB)); // uses P2SafeB (never names P2SafeA)
+    CHECK(contains(result.files, h.fUseSafeC)); // uses P2SafeC (never names P2SafeA)
+    // Unrelated (aliased/sealed) subtrees are untouched by this clean edit.
     CHECK_FALSE(contains(result.files, h.fUseE));
+    CHECK_FALSE(contains(result.files, h.fUseAlias));
 }
 
-// B2 (mixin edge): editing a *module* must reach classes that include it and their subclasses.
-TEST_CASE("ComputeAffectedSetMixinBackEdge") {
+// SAFE CLASS (mixin edge): editing a clean *module* must reach classes that include it and their
+// subclasses, still bounded.
+TEST_CASE("ComputeAffectedSetMixinBackEdgeNotCapped") {
     auto h = buildHierarchy();
     auto opts = makeAffOpts();
     auto config = makeAffConfig(opts);
 
-    // Edit a.rb but treat the changed symbol as the module P2M (mixed into P2A).
-    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {}, {h.M});
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fSafeMod}, {}, {h.SafeM});
 
     CHECK_FALSE(result.exceededCap);
-    CHECK(contains(result.files, h.fa));    // defines P2A (includes P2M)
-    CHECK(contains(result.files, h.fb));    // P2B < P2A
-    CHECK(contains(result.files, h.fc));    // P2C < P2B
-    CHECK(contains(result.files, h.fUseB)); // uses P2B
-    CHECK(contains(result.files, h.fUseC)); // uses P2C
+    CHECK(contains(result.files, h.fSafeA));    // includes P2SafeM
+    CHECK(contains(result.files, h.fSafeB));    // P2SafeB < P2SafeA
+    CHECK(contains(result.files, h.fSafeC));    // P2SafeC < P2SafeB
+    CHECK(contains(result.files, h.fUseSafeB)); // uses P2SafeB
+    CHECK(contains(result.files, h.fUseSafeC)); // uses P2SafeC
     CHECK_FALSE(contains(result.files, h.fUseE));
 }
 
-// The gate BITES: without the ancestor closure (empty changedSymbols -> bare one-hop fan-out over
-// changedNames), the subclass-using files go UNCONTAINED. Proves the closure is load-bearing.
+// The ancestor closure is LOAD-BEARING: without it (empty changedSymbols -> bare one-hop fan-out
+// over changedNames), the subclass-using files go UNCONTAINED. So the closure is not decorative —
+// removing it would turn the SAFE bounded set into an unsound one (which is why the safe class
+// depends on it, and why anything the closure cannot bound is CAPPED, not silently trusted).
 TEST_CASE("ComputeAffectedSetOneHopMissesSubclassUsers") {
     auto h = buildHierarchy();
     auto opts = makeAffOpts();
     auto config = makeAffConfig(opts);
 
-    // Same edit, but no ancestor roots. changedNames = {P2A}; nobody's usages mention P2A.
-    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {});
+    // Same clean edit, but no ancestor roots. changedNames = {P2SafeA}; nobody's usages name it.
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fSafeA}, {h.hSafeA}, {});
 
     CHECK_FALSE(result.exceededCap);
-    CHECK(contains(result.files, h.fa)); // only the seed
-    CHECK_FALSE(contains(result.files, h.fUseB));
-    CHECK_FALSE(contains(result.files, h.fUseC));
-    CHECK_FALSE(contains(result.files, h.fb));
-    CHECK_FALSE(contains(result.files, h.fc));
-    // The alias-index fold is likewise driven by the visited-class closure: with no roots, the
-    // re-exported-constant user is uncontained. Proves the alias index is load-bearing.
-    CHECK_FALSE(contains(result.files, h.fUseAlias));
+    CHECK(contains(result.files, h.fSafeA)); // only the seed
+    CHECK_FALSE(contains(result.files, h.fUseSafeB));
+    CHECK_FALSE(contains(result.files, h.fUseSafeC));
+    CHECK_FALSE(contains(result.files, h.fSafeB));
+    CHECK_FALSE(contains(result.files, h.fSafeC));
 }
 
-// B2 (constant-alias / re-export edge): editing a class must pull in files that reference it ONLY
-// through a re-exported constant (`AliasA = A`), even though those files never write the token `A`
-// and never subclass it. This is the reviewer's re-exported-constant hole: the resolver dealiases
-// the reference before its name/resolve-phase checks (e.g. generic-arity 5045), so a resolver-phase
-// property of A propagates to alias users the plain ancestor/one-hop fan-out cannot reach.
-TEST_CASE("ComputeAffectedSetReachesReExportedConstantUsers") {
+// CAP H1 (constant-alias / re-export / type-alias): editing a class that is the TARGET of any
+// static-field alias must CAP. A file may reference such a class ONLY through the alias token
+// (never naming the class or a subclass), so it escapes {name-mention ∪ ancestor closure}; rather
+// than fold every alias shape (whack-a-mole), we cannot prove the bounded set complete, so we cap.
+// P2A is the target of both P2AliasA (class alias) and P2TypeAlias (T.type_alias).
+TEST_CASE("ComputeAffectedSetAliasTargetCaps") {
     auto h = buildHierarchy();
-    auto opts = makeAffOpts();
+    auto opts = makeAffOpts(); // generous size cap: the cap here is the ALIAS cap, not size
     auto config = makeAffConfig(opts);
 
-    // Edit a.rb (defines P2A). changedSymbols = {P2A}; changedNames = {P2A}. use_alias.rb names only
-    // P2AliasA, so neither the one-hop fan-out over {P2A} nor the ancestor BFS (the alias is a static
-    // field, not a class edge) reaches it — only the reverse-alias index does.
     auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {h.A});
-
-    CHECK_FALSE(result.exceededCap);
-    CHECK(contains(result.files, h.fa));        // seed (edited)
-    CHECK(contains(result.files, h.fUseAlias)); // references P2A only via the alias  <-- the fix
-    // Unrelated subtree still untouched.
-    CHECK_FALSE(contains(result.files, h.fUseE));
-    CHECK_FALSE(contains(result.files, h.fe));
+    CHECK(result.exceededCap); // <-- alias indirection into the closure -> full-slow-path fallback
 }
 
-// Type-alias edge (holes 4/5): editing a class must pull in files that reference it ONLY through a
-// `T.type_alias { A }` field. Such a field has isClassAlias()==false (its resultType is the aliased
-// type, not an AliasType), so the pre-fix constant-alias index skipped it; the alias's name is now
-// folded onto every class its aliased type references.
-TEST_CASE("ComputeAffectedSetReachesTypeAliasUsers") {
+// CAP H1 BITES / non-vacuity: the SAME class, edited with the alias index unable to reach it,
+// would NOT cap. We approximate "alias index can't reach it" by editing the clean P2SafeA (no
+// alias) with the same generous cap: it must NOT cap. This isolates the alias cap as the cause
+// of the cap above (rather than e.g. the size cap firing for both).
+TEST_CASE("ComputeAffectedSetAliasCapIsAliasSpecific") {
     auto h = buildHierarchy();
     auto opts = makeAffOpts();
     auto config = makeAffConfig(opts);
 
-    // Edit a.rb (defines P2A). use_talias.rb names only P2TypeAlias, so neither the one-hop fan-out
-    // over {P2A} nor the ancestor BFS reaches it — only the type-alias fold does.
-    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {h.A});
-
-    CHECK_FALSE(result.exceededCap);
-    CHECK(contains(result.files, h.fa));         // seed (edited)
-    CHECK(contains(result.files, h.fUseTAlias)); // references P2A only via T.type_alias  <-- the fix
-    CHECK_FALSE(contains(result.files, h.fUseE));
+    auto aliased = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {h.A});
+    auto clean = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fSafeA}, {h.hSafeA}, {h.SafeA});
+    CHECK(aliased.exceededCap);     // P2A is an alias target
+    CHECK_FALSE(clean.exceededCap); // P2SafeA (same shape, no alias) is not
 }
 
-// Enum-value-alias edge (hole 3): editing an enum must pull in files that match on its values ONLY
-// through value-constant aliases (`V = SomeEnum::Value`). The alias is an AliasType chain that
-// bottoms out at a static field (not a class), which the pre-fix index dropped; it is now folded
-// onto both the value's singleton subclass (reached from the enum in the ancestor BFS) and the
-// enum that owns the value constant.
-TEST_CASE("ComputeAffectedSetReachesEnumValueAliasUsers") {
+// CAP H1 (enum-value alias): editing an enum whose value singleton subclass is the target of a
+// value-constant alias (`V = SomeEnum::Value`) must CAP — an exhaustive `case` reached only through
+// such value-aliases would otherwise be missed. The value singleton is pulled into the closure by
+// the ancestor BFS and is an alias target, so H1 fires.
+TEST_CASE("ComputeAffectedSetEnumValueAliasTargetCaps") {
     auto h = buildHierarchy();
     auto opts = makeAffOpts();
     auto config = makeAffConfig(opts);
 
-    // Edit enum.rb (defines P2Enum). use_enum_alias.rb names only P2ValAlias.
     auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fEnum}, {h.hEnum}, {h.Enum});
-
-    CHECK_FALSE(result.exceededCap);
-    CHECK(contains(result.files, h.fEnum));         // seed (edited)
-    CHECK(contains(result.files, h.fUseEnumAlias)); // matches enum only via value alias  <-- the fix
-    CHECK_FALSE(contains(result.files, h.fUseE));
+    CHECK(result.exceededCap);
 }
 
-// The hard cap: an affected set larger than k * lspMaxFilesOnFastPath signals the full-slow-path
-// fallback (exceededCap), so a Phase-4 caller never trusts an oversized partial set.
-TEST_CASE("ComputeAffectedSetCapTriggersFallback") {
+// Preserved negative control — the OVERSIZE fan-out cap: an affected set larger than
+// k * lspMaxFilesOnFastPath signals the full-slow-path fallback, so a Phase-4 caller never trusts
+// an oversized partial set. Uses the clean subtree so the trigger is SIZE, not alias.
+TEST_CASE("ComputeAffectedSetOversizeCapTriggersFallback") {
     auto h = buildHierarchy();
-    auto opts = makeAffOpts(1); // cap = 2 * 1 = 2; the closure already yields >2 files
+    auto opts = makeAffOpts(1); // cap = 2 * 1 = 2; the clean closure already yields >2 files
     auto config = makeAffConfig(opts);
 
-    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {h.A});
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fSafeA}, {h.hSafeA}, {h.SafeA});
     CHECK(result.exceededCap);
+}
+
+// ---- computeAffectedSetForSlowPath: the H2 (sealed cross-file) cap ------------------------------
+
+// Build an LSPFileUpdates that edits one file, giving the NEW File the provided usages/hierarchy.
+LSPFileUpdates makeSlowPathEdit(core::FileRef fref, string path, vector<core::WithoutUniqueNameHash> newUsages) {
+    LSPFileUpdates updates;
+    updates.hasNewFiles = false;
+    auto file = make_shared<core::File>(move(path), "", core::File::Type::Normal);
+    core::WithoutUniqueNameHash::sortAndDedupe(newUsages);
+    auto hash = make_unique<core::FileHash>();
+    hash->localSymbolTableHashes.hierarchyHash = nextHash++; // definition-changing edit
+    hash->usages.nameHashes = move(newUsages);
+    file->setFileHash(move(hash));
+    updates.updatedFileRefs.push_back(fref);
+    updates.updatedFiles.push_back(move(file));
+    return updates;
+}
+
+// CAP H2 (sealed-subclass exhaustiveness across files — the newhole `sealed_crossfile`): adding a
+// subclass of a sealed class in a DIFFERENT file than the one that defines the sealed class must
+// CAP. The matcher names the sealed parent (never the new subclass), and the parent is defined
+// entirely outside the edited file, so it is not in the fan-out — the bounded set would MISS the
+// matcher. The signal: the edited file's NEW usages mention the sealed class (`include SEAL_Base`).
+TEST_CASE("ComputeAffectedSetForSlowPathSealedCrossFileCaps") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    // Edit seal_sub.rb to add `class SEAL_C; include SEAL_Base; end`: its new usages now name
+    // SEAL_Base, a sealed class defined only in seal_base.rb (NOT edited).
+    auto updates = makeSlowPathEdit(h.fSealSub, "seal_sub.rb", {h.hSealFiller, h.hSealBase});
+    auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*h.gs, *config, updates);
+    CHECK(result.exceededCap); // <-- cross-file sealed subclass add -> full-slow-path fallback
+}
+
+// CAP H2 BITES / excuse control: editing the seal_sub.rb WITHOUT naming the sealed class must NOT
+// cap on the sealed trigger (the file mentions only its own filler). Proves the H2 cap keys on the
+// sealed mention, not merely on the existence of a sealed class in the workspace.
+TEST_CASE("ComputeAffectedSetForSlowPathNoSealedMentionNotCapped") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    auto updates = makeSlowPathEdit(h.fSealSub, "seal_sub.rb", {h.hSealFiller});
+    auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*h.gs, *config, updates);
+    CHECK_FALSE(result.exceededCap); // no sealed mention -> stays bounded
+}
+
+// CAP H3 (dangling binder — the eighth hole, found by adversarial probing): if prevGS holds an
+// unresolved ancestor (StubSuperClass) — `class DNG_Sub < Undefined` — a definition-changing edit
+// may bind it to a newly-added class along an edge absent from prevGS, flipping resolution in files
+// that reference the dangling subclass/alias only indirectly (e.g. a dangling `Alias = C` binding a
+// newly-added generic `C` gives `x: Alias` a 5045). computeAffectedSet cannot bound that, so CAPS.
+TEST_CASE("ComputeAffectedSetDanglingBinderCaps") {
+    auto d = buildDanglingGs();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    auto result = LSPFileUpdates::computeAffectedSet(*d.gs, *config, {d.fSub}, {d.hSub}, {});
+    CHECK(result.exceededCap);
+}
+
+// CAP H3 non-vacuity: buildHierarchy() has NO dangling binder, so a clean edit there stays bounded
+// (guarding against the H3 guard capping everything). This complements the safe-ancestor test.
+TEST_CASE("ComputeAffectedSetNoDanglingBinderStaysBounded") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fSafeA}, {h.hSafeA}, {h.SafeA});
+    CHECK_FALSE(result.exceededCap);
+}
+
+// CAP H2 excuse: editing the sealed class's OWN file (SEAL_Base is defined in the edited file) must
+// NOT cap on the sealed trigger — SEAL_Base is then a fan-out root, so the matcher that names it is
+// reached. This is why the same-file sealed edit (and enum-value-add) stays in the safe class.
+TEST_CASE("ComputeAffectedSetForSlowPathSealedSameFileNotCapped") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    // Edit seal_base.rb itself (still mentions SEAL_Base — its own definition).
+    auto updates = makeSlowPathEdit(h.fSealBase, "seal_base.rb", {h.hSealBase});
+    auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*h.gs, *config, updates);
+
+    CHECK_FALSE(result.exceededCap);               // SEAL_Base defined-in-edit -> not sealed-capped
+    CHECK(contains(result.files, h.fSealMatcher)); // the matcher naming SEAL_Base is reached
 }
 
 } // namespace sorbet::realmain::lsp::test
