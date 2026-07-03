@@ -912,6 +912,14 @@ pair<bool, core::packages::Stratum> LSPTypechecker::runSlowPath(LSPFileUpdates &
 
     if (committed) {
         prodCategoryCounterInc("lsp.updates", "slowpath");
+        // Incremental-resolver gate instrumentation (see dossier 01). The honest slow path re-derives
+        // the resolved symbol table from the payload for the whole workspace and reuses no prior
+        // resolved table, so every committed slow path is a resolved_table.reuse MISS whose affected
+        // set is the entire workspace. Later phases that reuse a persisted/partial resolved table flip
+        // this to a "hit" and shrink slow_path.affected_files toward the true fan-out; these counters
+        // are the A/B substrate for that work and the falsification harness's fallback assertions.
+        prodCategoryCounterInc("resolved_table.reuse", "miss");
+        prodCounterAdd("slow_path.affected_files", this->workspaceFiles.size());
         timeit.setTag("canceled", "false");
         // No need to keep around cancelation state!
         cancellationUndoState = nullptr;
