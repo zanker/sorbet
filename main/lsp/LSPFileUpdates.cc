@@ -1,5 +1,7 @@
 #include "main/lsp/LSPFileUpdates.h"
+#include "common/sort/sort.h"
 #include "core/core.h"
+#include <cstdlib>
 
 using namespace std;
 
@@ -243,12 +245,222 @@ LSPFileUpdates::fastPathFilesToTypecheck(const core::GlobalState &gs, const LSPC
 namespace {
 const UnorderedMap<core::FileRef, shared_ptr<core::File>> EMPTY_CONST_MAP;
 
-}
+// The `k` in the Phase-2 "fall back to the full slow path above k * lspMaxFilesOnFastPath" cap.
+// Matches the `2 *` short-circuit already used by fastPathFilesToTypecheck.
+constexpr size_t AFFECTED_SET_CAP_MULTIPLIER = 2;
+
+} // namespace
 
 LSPFileUpdates::FastPathFilesToTypecheckResult
 LSPFileUpdates::fastPathFilesToTypecheck(const core::GlobalState &gs, const LSPConfiguration &config,
                                          const vector<shared_ptr<core::File>> &updatedFiles) {
     return fastPathFilesToTypecheck(gs, config, updatedFiles, EMPTY_CONST_MAP);
+}
+
+LSPFileUpdates::ComputeAffectedSetResult
+LSPFileUpdates::computeAffectedSet(const core::GlobalState &prevGS, const LSPConfiguration &config,
+                                   const vector<core::FileRef> &changedFiles,
+                                   const vector<core::WithoutUniqueNameHash> &changedNames,
+                                   const vector<core::ClassOrModuleRef> &changedSymbols) {
+    Timer timeit(config.logger, "compute_affected_set");
+    ComputeAffectedSetResult result;
+
+    const size_t cap = AFFECTED_SET_CAP_MULTIPLIER * config.opts.lspMaxFilesOnFastPath;
+
+    // The edited files themselves are always in the affected set.
+    UnorderedSet<core::FileRef> affected;
+    for (auto fref : changedFiles) {
+        if (fref.exists()) {
+            affected.insert(fref);
+        }
+    }
+
+    // ---- Ancestor / mixin back-edges (blocker B2) --------------------------------------------
+    // Build the reverse ancestry graph (parent -> direct children over the superClass edge AND
+    // every mixin edge) and BFS from the shape-changed classes to their transitive subclasses /
+    // mixin-users.
+    //
+    // We intentionally do NOT reuse getSubclassesSlow (lsp_helpers.cc): its memoization is
+    // symbol-id-order dependent (it only recurses through superClass, checking mixins against
+    // already-memoized ids) and so can miss a transitive include-through-a-module chain when the
+    // module's id is greater than the user's. The containment obligation here requires an
+    // order-independent, sound closure, which the explicit reverse-BFS below provides.
+    const uint32_t nClasses = prevGS.classAndModulesUsed();
+    vector<vector<core::ClassOrModuleRef>> reverseEdges(nClasses);
+    for (uint32_t i = 1; i < nClasses; ++i) {
+        auto klass = core::ClassOrModuleRef(prevGS, i);
+        auto data = klass.data(prevGS);
+        auto super = data->superClass();
+        if (super.exists() && super.id() < nClasses) {
+            reverseEdges[super.id()].push_back(klass);
+        }
+        for (auto mixin : data->mixins()) {
+            if (mixin.exists() && mixin.id() < nClasses) {
+                reverseEdges[mixin.id()].push_back(klass);
+            }
+        }
+    }
+
+    // The fan-out name set: the caller's changed names plus the names of every class in the
+    // ancestor closure, so files that merely *use* a subclass (and never name the edited class)
+    // are reached by the name fan-out below.
+    vector<core::WithoutUniqueNameHash> fanoutNames = changedNames;
+
+    vector<bool> visited(nClasses, false);
+    vector<core::ClassOrModuleRef> worklist;
+    for (auto root : changedSymbols) {
+        if (root.exists() && root.id() < nClasses && !visited[root.id()]) {
+            visited[root.id()] = true;
+            worklist.push_back(root);
+        }
+    }
+    while (!worklist.empty()) {
+        auto klass = worklist.back();
+        worklist.pop_back();
+        auto data = klass.data(prevGS);
+        // Files that DEFINE this class (a reopened class has multiple locs / files).
+        for (auto loc : data->locs()) {
+            if (loc.file().exists()) {
+                affected.insert(loc.file());
+            }
+        }
+        // Its name feeds the fan-out so *users* of the subclass are caught.
+        if (data->name.exists()) {
+            auto nameHash = core::WithoutUniqueNameHash(prevGS, data->name);
+            if (nameHash.isDefined()) {
+                fanoutNames.push_back(nameHash);
+            }
+        }
+        for (auto child : reverseEdges[klass.id()]) {
+            if (!visited[child.id()]) {
+                visited[child.id()] = true;
+                worklist.push_back(child);
+            }
+        }
+    }
+
+    auto finalize = [&result](UnorderedSet<core::FileRef> &affected) {
+        result.files.assign(affected.begin(), affected.end());
+        fast_sort(result.files);
+    };
+
+    // The ancestor closure alone can already exceed the cap (e.g. a deep/wide subclass tree); a
+    // caller reusing the prior resolved table must then take the full slow path.
+    if (affected.size() > cap) {
+        result.exceededCap = true;
+        finalize(affected);
+        return result;
+    }
+
+    // ---- One-hop name fan-out over the augmented name set -------------------------------------
+    // Mirrors fastPathFilesToTypecheck's usages.nameHashes intersection, but over
+    // (changedNames ∪ ancestor-closure names).
+    if (fanoutNames.empty()) {
+        finalize(affected);
+        return result;
+    }
+    core::WithoutUniqueNameHash::sortAndDedupe(fanoutNames);
+
+    size_t i = 0;
+    // skip idx 0 (corresponds to the File that does not exist, so it contains nullptr)
+    for (auto &oldFile : prevGS.getFiles().subspan(1)) {
+        i++;
+        auto ref = core::FileRef(i);
+        if (oldFile == nullptr || oldFile->isPayload()) {
+            continue;
+        }
+        if (affected.contains(ref)) {
+            continue;
+        }
+        if (oldFile->getFileHash() == nullptr) {
+            continue;
+        }
+        if (!intersects(fanoutNames, oldFile->getFileHash()->usages.nameHashes)) {
+            continue;
+        }
+        affected.insert(ref);
+        if (affected.size() > cap) {
+            // Unbounded fan-out: a caller reusing the prior resolved table must take the full slow
+            // path. Stop early (like fastPathFilesToTypecheck's short-circuit).
+            result.exceededCap = true;
+            finalize(affected);
+            return result;
+        }
+    }
+
+    finalize(affected);
+    return result;
+}
+
+LSPFileUpdates::ComputeAffectedSetResult
+LSPFileUpdates::computeAffectedSetForSlowPath(const core::GlobalState &prevGS, const LSPConfiguration &config,
+                                              const LSPFileUpdates &updates) {
+    ComputeAffectedSetResult result;
+
+    // A new file introduces symbols not present in `prevGS`; the affected set cannot be bounded
+    // against the previous resolved table, so signal the full-slow-path fallback (matches the
+    // negative-control expectation in §8).
+    if (updates.hasNewFiles) {
+        result.exceededCap = true;
+        return result;
+    }
+
+    // Derive the three inputs of computeAffectedSet from the edit.
+    //
+    // This runs on the typechecker thread before the slow-path GlobalState copy, so the edited
+    // files' OLD hashes are still in `prevGS` at their FileRefs (evictedFiles is empty here — the
+    // "typechecker thread" case documented on fastPathFilesToTypecheck).
+    vector<core::FileRef> changedFiles;
+    vector<core::WithoutUniqueNameHash> changedNames;
+    UnorderedSet<core::FileRef> changedFileSet;
+
+    ENFORCE(updates.updatedFileRefs.size() == updates.updatedFiles.size());
+    for (size_t idx = 0; idx < updates.updatedFileRefs.size(); ++idx) {
+        auto fref = updates.updatedFileRefs[idx];
+        const auto &newFile = updates.updatedFiles[idx];
+        if (!fref.exists() || newFile == nullptr) {
+            continue;
+        }
+        changedFiles.push_back(fref);
+        changedFileSet.insert(fref);
+
+        const auto oldHash = fref.data(prevGS).getFileHash();
+        const auto newHash = newFile->getFileHash();
+        if (oldHash == nullptr || newHash == nullptr) {
+            continue;
+        }
+        // Names of every symbol that changed in this edited file (same key the one-hop fan-out
+        // uses). retypecheckableSymbolHashes are pre-sorted, so set_symmetric_difference works.
+        absl::c_set_symmetric_difference(oldHash->localSymbolTableHashes.retypecheckableSymbolHashes,
+                                         newHash->localSymbolTableHashes.retypecheckableSymbolHashes,
+                                         NameHashOutputIterator(changedNames));
+    }
+    core::WithoutUniqueNameHash::sortAndDedupe(changedNames);
+
+    // changedSymbols: every class/module with a definition loc in an edited file. This is a sound
+    // over-approximation of "the classes whose shape changed" — on the slow path we know a file's
+    // hierarchyHash changed but not which class, so every class it defines is a candidate root.
+    //
+    // Test hook (inert in production): SORBET_LSP_AFFECTED_SET_NO_ANCESTOR degrades this to the bare
+    // one-hop name fan-out (empty roots) so the containment gate can prove that the ancestor closure
+    // is load-bearing — the B2 cases (a subclass-using file that never names the edited class) go
+    // uncontained without it. Used only by run_containment.rb --prove-bites.
+    vector<core::ClassOrModuleRef> changedSymbols;
+    const char *noAncestor = std::getenv("SORBET_LSP_AFFECTED_SET_NO_ANCESTOR");
+    if (noAncestor == nullptr || noAncestor[0] == '\0') {
+        const uint32_t nClasses = prevGS.classAndModulesUsed();
+        for (uint32_t i = 1; i < nClasses; ++i) {
+            auto klass = core::ClassOrModuleRef(prevGS, i);
+            for (auto loc : klass.data(prevGS)->locs()) {
+                if (changedFileSet.contains(loc.file())) {
+                    changedSymbols.push_back(klass);
+                    break;
+                }
+            }
+        }
+    }
+
+    return computeAffectedSet(prevGS, config, changedFiles, changedNames, changedSymbols);
 }
 
 } // namespace sorbet::realmain::lsp

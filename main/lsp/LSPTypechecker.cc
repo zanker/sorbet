@@ -26,11 +26,39 @@
 #include "main/lsp/UndoState.h"
 #include "main/lsp/json_types.h"
 #include "main/lsp/notifications/indexer_initialization.h"
+#include <cstdlib>
+#include <fstream>
 #include "main/pipeline/pipeline.h"
 
 namespace sorbet::realmain::lsp {
 using namespace std;
 namespace {
+
+// Phase-2 (dossier 01) test hook: when SORBET_LSP_AFFECTED_SET_OUT names a file, append one JSON
+// line describing the affected set computed for this committed slow path. Inert unless the env var
+// is set (production never sets it), so this does not affect the shipped binary's behavior. The
+// containment gate (scratchpad/audit/run_containment.rb) consumes these lines.
+void maybeDumpAffectedSet(const core::GlobalState &gs, uint32_t epoch,
+                          const LSPFileUpdates::ComputeAffectedSetResult &affected) {
+    const char *out = std::getenv("SORBET_LSP_AFFECTED_SET_OUT");
+    if (out == nullptr || out[0] == '\0') {
+        return;
+    }
+    std::string filesJson;
+    bool first = true;
+    for (auto fref : affected.files) {
+        if (!fref.exists()) {
+            continue;
+        }
+        filesJson += fmt::format("{}\"{}\"", first ? "" : ",", fref.data(gs).path());
+        first = false;
+    }
+    std::ofstream ofs(out, std::ios::app);
+    if (ofs) {
+        ofs << fmt::format("{{\"epoch\":{},\"capped\":{},\"size\":{},\"files\":[{}]}}\n", epoch,
+                           affected.exceededCap ? "true" : "false", affected.files.size(), filesJson);
+    }
+}
 
 void sendTypecheckInfo(const LSPConfiguration &config, const core::GlobalState &gs, SorbetTypecheckRunStatus status,
                        TypecheckingPath typecheckingPath, vector<core::FileRef> filesTypechecked,
@@ -587,9 +615,17 @@ pair<bool, core::packages::Stratum> LSPTypechecker::runSlowPath(LSPFileUpdates &
 
     core::packages::Stratum startingStratum(0);
     UnorderedSet<core::FileRef> openFiles;
+    // Phase-2 (dossier 01, §6/B2/B3): compute the transitively-closed affected-file set alongside
+    // the existing logic, BEHAVIOR-NEUTRALLY. `*this->gs` here is still the previous resolved table
+    // (prevGS) and the edited files' old hashes are still in it -- both are required by
+    // computeAffectedSetForSlowPath and both are gone after the copyForSlowPath exchange below.
+    // This does not (yet) change the fast/slow decision; Phase 4 is what consumes it.
+    optional<LSPFileUpdates::ComputeAffectedSetResult> affectedSet;
     ENFORCE(this->cancellationUndoState == nullptr);
     if (cancelable) {
         timeit.setTag("cancelable", "true");
+
+        affectedSet = LSPFileUpdates::computeAffectedSetForSlowPath(*this->gs, *this->config, updates);
 
         startingStratum = determineStartingStratum(*this->gs, this->fileToStratum, this->lastStratum, updates);
 
@@ -920,6 +956,19 @@ pair<bool, core::packages::Stratum> LSPTypechecker::runSlowPath(LSPFileUpdates &
         // are the A/B substrate for that work and the falsification harness's fallback assertions.
         prodCategoryCounterInc("resolved_table.reuse", "miss");
         prodCounterAdd("slow_path.affected_files", this->workspaceFiles.size());
+        // Phase-2 gate instrumentation: the size of the transitively-closed affected set computed
+        // above (vs. slow_path.affected_files = the whole workspace re-typechecked today). Phase 4
+        // is what makes the slow path actually reuse the complement of this set. FileRefs are stable
+        // across the copyForSlowPath exchange, so `*this->gs` resolves the same paths.
+        if (affectedSet.has_value()) {
+            prodCounterAdd("slow_path.affected_set_size", affectedSet->files.size());
+            if (affectedSet->exceededCap) {
+                prodCategoryCounterInc("slow_path.affected_set", "capped");
+            } else {
+                prodCategoryCounterInc("slow_path.affected_set", "bounded");
+            }
+            maybeDumpAffectedSet(*this->gs, updates.epoch, *affectedSet);
+        }
         timeit.setTag("canceled", "false");
         // No need to keep around cancelation state!
         cancellationUndoState = nullptr;

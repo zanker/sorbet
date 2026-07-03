@@ -4,6 +4,7 @@
 #include "ast/ast.h"
 #include "common/common.h"
 #include "core/FileHash.h"
+#include "core/SymbolRef.h"
 #include "main/lsp/LSPConfiguration.h"
 
 namespace sorbet::realmain::lsp {
@@ -100,6 +101,62 @@ public:
     fastPathFilesToTypecheck(const core::GlobalState &gs, const LSPConfiguration &config,
                              const std::vector<std::shared_ptr<core::File>> &updatedFiles,
                              const UnorderedMap<core::FileRef, std::shared_ptr<core::File>> &evictedFiles);
+
+    // ---- Phase 2 (dossier 01 incremental-resolver, §6, blockers B2/B3) ----------------------
+    //
+    // Transitively-closed affected-file set for a hierarchy-changing (slow-path) edit: a superset
+    // of the files whose from-scratch resolution can change.
+    //
+    // The current one-hop fan-out (`fastPathFilesToTypecheck`) only reaches files that mention a
+    // changed *name* by source token. A hierarchy change ripples through *subclasses*: reopening
+    // `A` to add a mixin changes dispatch in every file that uses a subclass `B < A`, and those
+    // files mention `B`, not `A`. `computeAffectedSet` closes that gap by adding
+    // **ancestor/mixin back-edges** (blocker B2): from every shape-changed class it walks the
+    // reverse superClass+mixin graph to all transitive subclasses / mixin-users, pulls in the
+    // files that DEFINE them, and folds their names into the fan-out so files that merely USE a
+    // subclass are reached too.
+    //
+    // Soundness — empirically gated on the §8 falsification corpus (see
+    // scratchpad/audit/run_containment.rb): the returned set is a SUPERSET of every file whose
+    // name/resolve-phase output changes, i.e. it is sound for *resolve* reuse. It deliberately does
+    // NOT close over indirect resolved-type inference edges (blocker B3, e.g. `x.m.n` where the
+    // shape of `m`'s return type changed and the caller never names it): that reverse-type closure
+    // is not transitively cheap, so a caller that wants to reuse prior *typecheck* results must
+    // still re-typecheck the whole workspace (the documented B3 fallback). The one §8 case not
+    // covered by the ancestor closure — `indirect_type_dependency` — is exactly this B3 edge.
+    //
+    // Phase 2 is BEHAVIOR-NEUTRAL: this is computed alongside the existing fast/slow decision and
+    // does not (yet) change it or any diagnostics. Wiring it into the slow path is Phase 4.
+    struct ComputeAffectedSetResult {
+        // Sorted (by FileRef id), unique. Only complete/meaningful when `exceededCap` is false.
+        std::vector<core::FileRef> files;
+        // True => the affected set exceeded `k * lspMaxFilesOnFastPath`; a caller reusing the prior
+        // resolved table MUST fall back to the full slow path (whole workspace). `files` is then an
+        // incomplete prefix and must not be treated as the whole affected set.
+        bool exceededCap = false;
+    };
+
+    // The testable primitive (dossier signature: computeAffectedSet(prevGS, changedNames,
+    // changedSymbols); `config` supplies the cap threshold and `changedFiles` the seed).
+    //   - changedFiles:   the edited files' FileRefs (in prevGS) — always in the result.
+    //   - changedNames:   name hashes of symbols that changed in the edited files (the existing
+    //                     one-hop fan-out key). Need not be pre-sorted.
+    //   - changedSymbols: the classes/modules whose shape may have changed (roots of the reverse
+    //                     ancestry walk); a sound over-approximation is "every class defined in an
+    //                     edited file".
+    static ComputeAffectedSetResult
+    computeAffectedSet(const core::GlobalState &prevGS, const LSPConfiguration &config,
+                       const std::vector<core::FileRef> &changedFiles,
+                       const std::vector<core::WithoutUniqueNameHash> &changedNames,
+                       const std::vector<core::ClassOrModuleRef> &changedSymbols);
+
+    // Slow-path glue: derives (changedFiles, changedNames, changedSymbols) from `updates` against
+    // the previous resolved GlobalState `prevGS`, then calls `computeAffectedSet`. Intended to run
+    // on the typechecker thread at the top of a cancelable slow path, where `prevGS` is still the
+    // previous resolved table and the edited files' OLD hashes are still in `prevGS`.
+    static ComputeAffectedSetResult computeAffectedSetForSlowPath(const core::GlobalState &prevGS,
+                                                                  const LSPConfiguration &config,
+                                                                  const LSPFileUpdates &updates);
 };
 } // namespace sorbet::realmain::lsp
 

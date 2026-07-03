@@ -1,11 +1,21 @@
 #include "doctest/doctest.h"
 // has to go first as it violates our requirements
 
+#include "absl/algorithm/container.h"
 #include "ast/ast.h"
+#include "core/ErrorQueue.h"
 #include "core/FileHash.h"
+#include "core/NullFlusher.h"
+#include "core/Unfreeze.h"
 #include "core/core.h"
+#include "main/lsp/LSPConfiguration.h"
 #include "main/lsp/LSPFileUpdates.h"
+#include "main/lsp/LSPMessage.h"
+#include "main/lsp/LSPOutput.h"
 #include "main/lsp/json_types.h"
+#include "main/options/options.h"
+#include "payload/payload.h"
+#include "spdlog/sinks/null_sink.h"
 
 namespace sorbet::realmain::lsp::test {
 
@@ -29,6 +39,117 @@ shared_ptr<core::File> makeFile(string path, string contents) {
 void addFile(LSPFileUpdates &updates, core::FileRef fref, string path, string contents) {
     updates.updatedFileRefs.push_back(fref);
     updates.updatedFiles.push_back(makeFile(move(path), move(contents)));
+}
+
+// ---- computeAffectedSet (Phase 2) test scaffolding --------------------------------------------
+auto affNullSink = make_shared<spdlog::sinks::null_sink_mt>();
+auto affLogger = make_shared<spdlog::logger>("affected-set-test", affNullSink);
+
+options::Options makeAffOpts(uint32_t maxFilesOnFastPath = 100) {
+    options::Options opts;
+    opts.rawInputDirNames.emplace_back(""); // LSPConfiguration requires exactly one input dir
+    opts.lspMaxFilesOnFastPath = maxFilesOnFastPath;
+    return opts;
+}
+
+shared_ptr<LSPConfiguration> makeAffConfig(const options::Options &opts) {
+    auto config = make_shared<LSPConfiguration>(opts, make_shared<LSPOutputToVector>(), affLogger, false);
+    InitializeParams initParams("", make_unique<ClientCapabilities>());
+    initParams.rootPath = "";
+    initParams.initializationOptions = make_unique<SorbetInitializationOptions>();
+    config->setClientConfig(make_shared<LSPClientConfiguration>(initParams));
+    config->markInitialized();
+    return config;
+}
+
+// A small resolved-shape GlobalState:
+//   module P2M
+//   class  P2A < Object; include P2M   (a.rb)
+//   class  P2B < P2A                    (b.rb)
+//   class  P2C < P2B                    (c.rb)
+//   class  P2E < Object   (unrelated)   (e.rb)
+// plus files that only USE a subclass by name (never naming the edited class):
+//   use_b.rb  -> usages {P2B}
+//   use_c.rb  -> usages {P2C}
+//   use_e.rb  -> usages {P2E}
+struct Hierarchy {
+    unique_ptr<core::GlobalState> gs;
+    core::FileRef fa, fb, fc, fe, fUseB, fUseC, fUseE;
+    core::ClassOrModuleRef M, A, B, C, E;
+    core::WithoutUniqueNameHash hA, hB, hC, hE;
+};
+
+Hierarchy buildHierarchy() {
+    Hierarchy h;
+    auto errorQueue = make_shared<core::ErrorQueue>(*affLogger, *affLogger, make_shared<core::NullFlusher>());
+    h.gs = make_unique<core::GlobalState>(errorQueue);
+    unique_ptr<const OwnedKeyValueStore> kvstore;
+    options::Options opts;
+    payload::createInitialGlobalState(*h.gs, opts, kvstore);
+    auto &gs = *h.gs;
+
+    core::UnfreezeFileTable fileTable(gs);
+    core::UnfreezeNameTable nameTable(gs);
+    core::UnfreezeSymbolTable symbolTable(gs);
+
+    // Bare files (no hash yet); the FileHash with usages is set below once the names exist.
+    // (File::setFileHash is a no-op once a hash is present, so we must not pre-hash here.)
+    auto mk = [&](string path) {
+        return gs.enterFile(make_shared<core::File>(move(path), "", core::File::Type::Normal));
+    };
+    h.fa = mk("a.rb");
+    h.fb = mk("b.rb");
+    h.fc = mk("c.rb");
+    h.fe = mk("e.rb");
+    h.fUseB = mk("use_b.rb");
+    h.fUseC = mk("use_c.rb");
+    h.fUseE = mk("use_e.rb");
+
+    auto nM = gs.enterNameConstant("P2M");
+    auto nA = gs.enterNameConstant("P2A");
+    auto nB = gs.enterNameConstant("P2B");
+    auto nC = gs.enterNameConstant("P2C");
+    auto nE = gs.enterNameConstant("P2E");
+
+    h.M = gs.enterClassSymbol(core::Loc(h.fa, 0, 0), core::Symbols::root(), nM);
+    h.A = gs.enterClassSymbol(core::Loc(h.fa, 0, 0), core::Symbols::root(), nA);
+    h.B = gs.enterClassSymbol(core::Loc(h.fb, 0, 0), core::Symbols::root(), nB);
+    h.C = gs.enterClassSymbol(core::Loc(h.fc, 0, 0), core::Symbols::root(), nC);
+    h.E = gs.enterClassSymbol(core::Loc(h.fe, 0, 0), core::Symbols::root(), nE);
+
+    h.M.data(gs)->setSuperClass(core::Symbols::Module());
+    h.A.data(gs)->setSuperClass(core::Symbols::Object());
+    h.A.data(gs)->mixins().emplace_back(h.M); // include P2M
+    h.B.data(gs)->setSuperClass(h.A);
+    h.C.data(gs)->setSuperClass(h.B);
+    h.E.data(gs)->setSuperClass(core::Symbols::Object());
+
+    h.hA = core::WithoutUniqueNameHash(gs, nA);
+    h.hB = core::WithoutUniqueNameHash(gs, nB);
+    h.hC = core::WithoutUniqueNameHash(gs, nC);
+    h.hE = core::WithoutUniqueNameHash(gs, nE);
+
+    auto setUsages = [&](core::FileRef fref, vector<core::WithoutUniqueNameHash> names) {
+        core::WithoutUniqueNameHash::sortAndDedupe(names);
+        auto hash = make_unique<core::FileHash>();
+        hash->localSymbolTableHashes.hierarchyHash = 1;
+        hash->usages.nameHashes = move(names);
+        fref.data(gs).setFileHash(move(hash));
+    };
+    setUsages(h.fUseB, {h.hB});
+    setUsages(h.fUseC, {h.hC});
+    setUsages(h.fUseE, {h.hE});
+    // Definition files mention nothing relevant (isolates the ancestor-closure contribution).
+    setUsages(h.fa, {h.hA});
+    setUsages(h.fb, {h.hB});
+    setUsages(h.fc, {h.hC});
+    setUsages(h.fe, {h.hE});
+
+    return h;
+}
+
+bool contains(const vector<core::FileRef> &files, core::FileRef f) {
+    return absl::c_find(files, f) != files.end();
 }
 
 } // namespace
@@ -171,6 +292,79 @@ TEST_CASE("MergeOlderPreemptionExpected") {
 
     newUpdates.mergeOlder(oldUpdates);
     CHECK_EQ(7, newUpdates.preemptionsExpected);
+}
+
+// ---- Phase 2 (dossier 01, §6/§8, blockers B2/B3): computeAffectedSet ---------------------------
+
+// B2: editing a class must pull in files that USE its (transitive) subclasses, even though those
+// files never name the edited class. This is the ancestor/mixin back-edge the one-hop fan-out lacks.
+TEST_CASE("ComputeAffectedSetAncestorClosureReachesSubclassUsers") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts(); // cap = 2 * 100 -> no cap here
+    auto config = makeAffConfig(opts);
+
+    // Edit a.rb (defines P2A). changedSymbols = {P2A}; changedNames = {P2A} (as the slow path glue
+    // would derive). No file's usages contain P2A, so the one-hop fan-out alone reaches nobody.
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {h.A});
+
+    CHECK_FALSE(result.exceededCap);
+    // The edited file, the files defining the transitive subclasses, and the files that USE those
+    // subclasses (by name only) are all present.
+    CHECK(contains(result.files, h.fa));    // seed (edited)
+    CHECK(contains(result.files, h.fb));    // defines P2B < P2A
+    CHECK(contains(result.files, h.fc));    // defines P2C < P2B
+    CHECK(contains(result.files, h.fUseB)); // uses P2B (never names P2A)  <-- the B2 win
+    CHECK(contains(result.files, h.fUseC)); // uses P2C (never names P2A)  <-- the B2 win
+    // Unrelated subtree is untouched.
+    CHECK_FALSE(contains(result.files, h.fe));
+    CHECK_FALSE(contains(result.files, h.fUseE));
+}
+
+// B2 (mixin edge): editing a *module* must reach classes that include it and their subclasses.
+TEST_CASE("ComputeAffectedSetMixinBackEdge") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    // Edit a.rb but treat the changed symbol as the module P2M (mixed into P2A).
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {}, {h.M});
+
+    CHECK_FALSE(result.exceededCap);
+    CHECK(contains(result.files, h.fa));    // defines P2A (includes P2M)
+    CHECK(contains(result.files, h.fb));    // P2B < P2A
+    CHECK(contains(result.files, h.fc));    // P2C < P2B
+    CHECK(contains(result.files, h.fUseB)); // uses P2B
+    CHECK(contains(result.files, h.fUseC)); // uses P2C
+    CHECK_FALSE(contains(result.files, h.fUseE));
+}
+
+// The gate BITES: without the ancestor closure (empty changedSymbols -> bare one-hop fan-out over
+// changedNames), the subclass-using files go UNCONTAINED. Proves the closure is load-bearing.
+TEST_CASE("ComputeAffectedSetOneHopMissesSubclassUsers") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    // Same edit, but no ancestor roots. changedNames = {P2A}; nobody's usages mention P2A.
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {});
+
+    CHECK_FALSE(result.exceededCap);
+    CHECK(contains(result.files, h.fa)); // only the seed
+    CHECK_FALSE(contains(result.files, h.fUseB));
+    CHECK_FALSE(contains(result.files, h.fUseC));
+    CHECK_FALSE(contains(result.files, h.fb));
+    CHECK_FALSE(contains(result.files, h.fc));
+}
+
+// The hard cap: an affected set larger than k * lspMaxFilesOnFastPath signals the full-slow-path
+// fallback (exceededCap), so a Phase-4 caller never trusts an oversized partial set.
+TEST_CASE("ComputeAffectedSetCapTriggersFallback") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts(1); // cap = 2 * 1 = 2; the closure already yields >2 files
+    auto config = makeAffConfig(opts);
+
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {h.A});
+    CHECK(result.exceededCap);
 }
 
 } // namespace sorbet::realmain::lsp::test
