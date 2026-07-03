@@ -493,6 +493,44 @@ bool hasDanglingBinder(const core::GlobalState &prevGS) {
     return false;
 }
 
+// True iff one of the edited files DEFINES a static-field class alias (`AliasA = A`,
+// `module M; Y = A; end`, `Z = SomeClass::SLOT`) — a static field whose resultType is an AliasType.
+//
+// Why this must CAP (the class-alias re-point family — survivors found by adversarial probing):
+// re-resolving the file that defines the alias can silently RE-POINT its target — either the RHS text
+// changed (`X = A` -> `X = B`) or a bare-constant RHS now resolves through a changed ancestor chain
+// (`X = SLOT` where the enclosing class's superclass flipped in the same edit). Class aliases are
+// DELIBERATELY excluded from retypecheckableSymbolHashes (GlobalState::hash: they feed only
+// classAliasHash/hierarchyHash, never the per-name map), so a re-point contributes NOTHING to
+// changedNames and roots NEITHER the old nor the new target. The ancestor closure and the H1
+// alias-target index — both keyed on the prevGS target — therefore never traverse the changed edge,
+// so a file that references the alias ONLY through its token escapes {name-mention ∪ ancestor closure}
+// even though its name/resolve diagnostics change (re-point to an abstract module -> 5023, to a
+// generic class -> 5045, to a plain module superclass -> 5067). We cannot bound that from prevGS, so
+// cap. (The canonical safe edit — a fresh leaf class referenced directly — defines no class alias, so
+// it stays bounded.) Precise name-matched alias-user resolution would need a persisted
+// reverse-dependency graph (Phase 4).
+bool changedFileDefinesClassAlias(const core::GlobalState &prevGS, const vector<core::FileRef> &changedFiles) {
+    if (changedFiles.empty()) {
+        return false;
+    }
+    UnorderedSet<core::FileRef> changed(changedFiles.begin(), changedFiles.end());
+    const uint32_t nFields = prevGS.fieldsUsed();
+    for (uint32_t i = 1; i < nFields; ++i) {
+        auto field = core::FieldRef(prevGS, i);
+        auto data = field.dataAllowingNone(prevGS);
+        if (!data->flags.isStaticField || !data->isClassAlias()) {
+            continue;
+        }
+        for (auto loc : data->locs()) {
+            if (loc.file().exists() && changed.contains(loc.file())) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 LSPFileUpdates::FastPathFilesToTypecheckResult
@@ -528,6 +566,19 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSet(
     // alias index cannot see it), flipping resolution in files that reference the binder only
     // indirectly. We cannot bound that, so cap. (No-op in a workspace with no such errors.)
     if (hasDanglingBinder(prevGS)) {
+        result.exceededCap = true;
+        finalize(affected);
+        return result;
+    }
+
+    // ---- CAP TRIGGER (H4): an edited file DEFINES a class alias --------------------------------
+    // A static-field class alias whose definition is in an edited file may be silently RE-POINTED by
+    // re-resolving that file, along an edge invisible to changedNames (class aliases are excluded from
+    // retypecheckableSymbolHashes) and unrooted (neither old nor new target enters the closure). Files
+    // that reference the alias only through its token would then slip {name-mention ∪ ancestor
+    // closure}, so the bounded set cannot be proven complete -> cap. (No-op unless an edited file
+    // actually defines a class alias; the canonical safe edit does not.)
+    if (changedFileDefinesClassAlias(prevGS, changedFiles)) {
         result.exceededCap = true;
         finalize(affected);
         return result;

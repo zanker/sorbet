@@ -684,4 +684,56 @@ TEST_CASE("ComputeAffectedSetForSlowPathSealedSameFileNotCapped") {
     CHECK(contains(result.files, h.fSealMatcher)); // the matcher naming SEAL_Base is reached
 }
 
+// CAP H4 (class-alias re-point — the alias-DEFINITION side, the four surviving cap holes): editing a
+// file that DEFINES a static-field class alias (`P2AliasA = P2A`) must CAP. Re-resolving that file
+// can silently re-point the alias — its RHS text changing (`X = A` -> `X = B`, the repoint_* /
+// alias_slow survivors) or a bare-constant RHS re-resolving through a flipped superclass in the SAME
+// edit (`X = SLOT`, the rebind_super_bareconst survivor). Class aliases are excluded from
+// retypecheckableSymbolHashes, so the re-point contributes NOTHING to changedNames and roots neither
+// target; a file naming ONLY the alias token then escapes {name-mention ∪ ancestor closure}. So the
+// bounded set cannot be proven complete regardless of what the edit adds to
+// changedNames/changedSymbols — here nothing (the invisible re-point) — and H4 must cap on the
+// alias-definition-in-edit signal alone.
+TEST_CASE("ComputeAffectedSetClassAliasDefinedInEditCaps") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts(); // generous size cap: the cap here is the class-alias cap, not size
+    auto config = makeAffConfig(opts);
+
+    // Edit alias.rb (defines P2AliasA = P2A). Empty changedNames/changedSymbols models the invisible
+    // re-point (plus, in the survivors, a piggybacked unrelated class that roots nothing reaching the
+    // alias users). H4 must still cap.
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fAlias}, {}, {});
+    CHECK(result.exceededCap);
+}
+
+// CAP H4 BITES / non-vacuity: editing a file that defines NO class alias (the clean safe_a.rb) with
+// the SAME empty inputs must NOT cap — proving H4 keys on the alias DEFINITION being in the edited
+// file, not merely on some class alias existing elsewhere in the workspace. Isolates the H4 cap as
+// the cause of the cap above (rather than e.g. the size or dangling-binder guards firing for both).
+TEST_CASE("ComputeAffectedSetClassAliasCapIsDefinitionSpecific") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    auto aliasEdit = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fAlias}, {}, {});
+    auto cleanEdit = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fSafeA}, {h.hSafeA}, {h.SafeA});
+    CHECK(aliasEdit.exceededCap);       // alias.rb defines the class alias P2AliasA -> capped
+    CHECK_FALSE(cleanEdit.exceededCap); // safe_a.rb defines only a class (no alias) -> bounded
+}
+
+// CAP H4 via the slow-path entry point (the shape the four survivors actually take): a didChange to
+// an alias-defining file, derived end-to-end by computeAffectedSetForSlowPath, must CAP even though
+// the class-alias re-point contributes nothing to the derived changedNames/changedSymbols.
+TEST_CASE("ComputeAffectedSetForSlowPathClassAliasDefinedInEditCaps") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    // alias.rb's OLD usages named P2A (its RHS). The re-point is invisible to the file hash, so the
+    // derived changedNames is empty; H4 caps on the alias-definition-in-edit signal alone.
+    auto updates = makeSlowPathEdit(h.fAlias, "alias.rb", {h.hA});
+    auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*h.gs, *config, updates);
+    CHECK(result.exceededCap); // <-- alias-definition-in-edit -> full-slow-path fallback
+}
+
 } // namespace sorbet::realmain::lsp::test
