@@ -26,3 +26,20 @@ cc_library(
         "//resolver/type_syntax",
     ],
 )
+
+cc_test(
+    name = "global_pass_test",
+    size = "small",
+    srcs = ["global_pass_test.cc"],
+    linkstatic = select({
+        "//tools/config:linkshared": 0,
+        "//conditions:default": 1,
+    }),
+    visibility = ["//tools:__pkg__"],
+    deps = [
+        "resolver",
+        "//core",
+        "@doctest//doctest",
+        "@doctest//doctest:main",
+    ],
+)

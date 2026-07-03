@@ -1,3 +1,4 @@
+#include "common/sort/sort.h"
 #include "common/timers/Timer.h"
 #include "core/Names.h"
 #include "core/core.h"
@@ -270,6 +271,71 @@ void resolveTypeMembers(core::GlobalState &gs, core::ClassOrModuleRef sym,
 
 }; // namespace
 
+namespace {
+
+// If we never saw a `class`/`module` declaration for `ref` (nor a use forcing its kind), default it
+// to a module and force its singleton into existence. Shared first-loop body of both the full and
+// the subset (Phase 3) ancestor finalization so the two behave identically.
+void defaultUnsetClassOrModuleToModule(core::GlobalState &gs, core::ClassOrModuleRef ref) {
+    if (!ref.data(gs)->isClassModuleSet()) {
+        // we did not see a declaration for this type not did we see it used. Default to module.
+        ref.data(gs)->setIsModule(true);
+        ref.data(gs)->singletonClass(gs); // force singleton class into existence
+    }
+}
+
+// Resolve a single class/module's superClass from `todo`/unset to its concrete default. This is the
+// load-bearing per-class step of ancestor finalization, factored out so the full pass
+// (`finalizeAncestors(gs)`) and the subset pass (`finalizeAncestors(gs, affectedClasses)`) produce
+// BYTE-IDENTICAL superClass assignments. Returns `true` iff `ref` is a singleton class whose
+// superClass was resolved here -- used only to reproduce the full pass's `singleton_classes.total`
+// metric; callers that don't emit metrics can ignore it.
+//
+// Note: the singleton branch reads the *attached* class's already-resolved superClass, so within any
+// iteration the attached class must be finalized before its singleton (the full pass gets this from
+// `newClassOrModules()` id-order; the subset pass sorts by id).
+bool resolveTodoSuperClass(core::GlobalState &gs, core::ClassOrModuleRef ref) {
+    if (ref.data(gs)->superClass().exists() && ref.data(gs)->superClass() != core::Symbols::todo()) {
+        return false;
+    }
+    if (ref == core::Symbols::Sorbet_Private_Static_ImplicitModuleSuperClass()) {
+        // only happens if we run without stdlib
+        ENFORCE(!core::Symbols::Sorbet_Private_Static_ImplicitModuleSuperClass().data(gs)->loc().exists());
+        ref.data(gs)->setSuperClass(core::Symbols::BasicObject());
+        return false;
+    }
+
+    auto attached = ref.data(gs)->attachedClass(gs);
+    bool isSingleton = attached.exists() && attached != core::Symbols::untyped();
+    if (isSingleton) {
+        if (attached.data(gs)->superClass() == core::Symbols::Sorbet_Private_Static_ImplicitModuleSuperClass()) {
+            // Note: this depends on attached classes having lower indexes in name table than their singletons
+            ref.data(gs)->setSuperClass(core::Symbols::Module());
+        } else {
+            ENFORCE(attached.data(gs)->superClass() != core::Symbols::todo());
+            auto singletonSuperClass = attached.data(gs)->superClass().data(gs)->lookupSingletonClass(gs);
+            if (!singletonSuperClass.exists()) {
+                singletonSuperClass = core::Symbols::Class();
+            }
+            ref.data(gs)->setSuperClass(singletonSuperClass);
+        }
+        return true;
+    } else {
+        if (ref.data(gs)->isClass()) {
+            if (core::Symbols::BasicObject() != ref && core::Symbols::top() != ref) {
+                ref.data(gs)->setSuperClass(core::Symbols::Object());
+            }
+        } else {
+            if (!core::Symbols::BasicObject().data(gs)->derivesFrom(gs, ref) && core::Symbols::BasicObject() != ref) {
+                ref.data(gs)->setSuperClass(core::Symbols::Sorbet_Private_Static_ImplicitModuleSuperClass());
+            }
+        }
+        return false;
+    }
+}
+
+} // namespace
+
 void Resolver::finalizeAncestors(core::GlobalState &gs) {
     Timer timer(gs.tracer(), "resolver.finalize_ancestors");
     int methodCount = 0;
@@ -283,11 +349,7 @@ void Resolver::finalizeAncestors(core::GlobalState &gs) {
         }
     }
     for (auto ref : gs.newClassOrModules()) {
-        if (!ref.data(gs)->isClassModuleSet()) {
-            // we did not see a declaration for this type not did we see it used. Default to module.
-            ref.data(gs)->setIsModule(true);
-            ref.data(gs)->singletonClass(gs); // force singleton class into existence
-        }
+        defaultUnsetClassOrModuleToModule(gs, ref);
     }
 
     auto n = gs.classAndModulesUsed();
@@ -300,42 +362,8 @@ void Resolver::finalizeAncestors(core::GlobalState &gs) {
                 moduleCount++;
             }
         }
-        if (ref.data(gs)->superClass().exists() && ref.data(gs)->superClass() != core::Symbols::todo()) {
-            continue;
-        }
-        if (ref == core::Symbols::Sorbet_Private_Static_ImplicitModuleSuperClass()) {
-            // only happens if we run without stdlib
-            ENFORCE(!core::Symbols::Sorbet_Private_Static_ImplicitModuleSuperClass().data(gs)->loc().exists());
-            ref.data(gs)->setSuperClass(core::Symbols::BasicObject());
-            continue;
-        }
-
-        auto attached = ref.data(gs)->attachedClass(gs);
-        bool isSingleton = attached.exists() && attached != core::Symbols::untyped();
-        if (isSingleton) {
+        if (resolveTodoSuperClass(gs, ref)) {
             singletonClassCount++;
-            if (attached.data(gs)->superClass() == core::Symbols::Sorbet_Private_Static_ImplicitModuleSuperClass()) {
-                // Note: this depends on attached classes having lower indexes in name table than their singletons
-                ref.data(gs)->setSuperClass(core::Symbols::Module());
-            } else {
-                ENFORCE(attached.data(gs)->superClass() != core::Symbols::todo());
-                auto singletonSuperClass = attached.data(gs)->superClass().data(gs)->lookupSingletonClass(gs);
-                if (!singletonSuperClass.exists()) {
-                    singletonSuperClass = core::Symbols::Class();
-                }
-                ref.data(gs)->setSuperClass(singletonSuperClass);
-            }
-        } else {
-            if (ref.data(gs)->isClass()) {
-                if (core::Symbols::BasicObject() != ref && core::Symbols::top() != ref) {
-                    ref.data(gs)->setSuperClass(core::Symbols::Object());
-                }
-            } else {
-                if (!core::Symbols::BasicObject().data(gs)->derivesFrom(gs, ref) &&
-                    core::Symbols::BasicObject() != ref) {
-                    ref.data(gs)->setSuperClass(core::Symbols::Sorbet_Private_Static_ImplicitModuleSuperClass());
-                }
-            }
         }
     }
     ENFORCE(n == gs.classAndModulesUsed(),
@@ -345,6 +373,41 @@ void Resolver::finalizeAncestors(core::GlobalState &gs) {
     prodCounterAdd("types.input.classes.total", classCount);
     prodCounterAdd("types.input.singleton_classes.total", singletonClassCount);
     prodCounterAdd("types.input.methods.total", methodCount);
+}
+
+void Resolver::finalizeAncestors(core::GlobalState &gs, absl::Span<const core::ClassOrModuleRef> affectedClasses) {
+    Timer timer(gs.tracer(), "resolver.finalize_ancestors.partial");
+
+    // Finalize only the affected closure instead of every `newClassOrModules()`. `resolveTodoSuperClass`
+    // is the same per-class step the full pass runs, so the superClass results are byte-identical for
+    // every class it touches. We must visit in symbol-id order because a singleton's superClass is
+    // derived from its attached class's (already-resolved) superClass, and attached classes always have
+    // lower ids than their singletons -- the full pass gets this ordering for free from
+    // `newClassOrModules()`.
+    std::vector<core::ClassOrModuleRef> ordered(affectedClasses.begin(), affectedClasses.end());
+    fast_sort(ordered, [](core::ClassOrModuleRef a, core::ClassOrModuleRef b) { return a.id() < b.id(); });
+
+    for (auto ref : ordered) {
+        defaultUnsetClassOrModuleToModule(gs, ref);
+    }
+    auto n = gs.classAndModulesUsed();
+    for (auto ref : ordered) {
+        resolveTodoSuperClass(gs, ref);
+    }
+    ENFORCE(n == gs.classAndModulesUsed(),
+            "Cannot add new classes in this loop--might not have finalized the new classes!")
+
+    // The `types.input.*` counters are workspace totals emitted by the full pass only; the subset pass
+    // is an incremental recompute of a slice, not a source of those totals.
+}
+
+void Resolver::finalizeAncestorsAndLinearizeIncremental(core::GlobalState &gs,
+                                                        absl::Span<const core::ClassOrModuleRef> affectedClasses) {
+    // Mirrors the `finalizeAncestors` -> `computeLinearization` ordering inside `Resolver::run`, but
+    // scoped to the affected closure. `finalizeAncestors` must run first so every affected class's
+    // superClass is concrete before `computeClassLinearization` walks the superclass chain.
+    Resolver::finalizeAncestors(gs, affectedClasses);
+    gs.computeLinearization(affectedClasses);
 }
 
 void Resolver::finalizeSymbols(core::GlobalState &gs,

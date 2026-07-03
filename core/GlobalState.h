@@ -360,6 +360,20 @@ public:
     void installIntrinsics();
     void computeLinearization();
 
+    // Subset-scoped linearization (dossier 01, Phase 3). Computes the linearization of only the
+    // classes in `affectedClasses` (plus, transitively, any of their still-uncomputed ancestors that
+    // `computeClassLinearization`'s recursion reaches), instead of every class in `newClassOrModules`.
+    //
+    // Produces BYTE-IDENTICAL `mixins()` (linearization vectors) to the full `computeLinearization()`
+    // for every class *provided* the caller has (a) reset `isLinearizationComputed` + restored the raw
+    // (declared) mixins for every class whose linearization can change, and (b) supplied an
+    // `affectedClasses` that is a superset of that changed-closure (the edited classes plus their
+    // transitive subclasses/mixin-users -- the Phase-2 ancestor/mixin back-edge closure). Classes
+    // outside the closure keep their already-computed linearization untouched. If the closure is
+    // under-set, a stale descendant linearization survives -- which the Phase-3 differential test
+    // deliberately provokes to prove the equality gate bites.
+    void computeLinearization(absl::Span<const ClassOrModuleRef> affectedClasses);
+
     // Expand symbol and name tables to the given lengths. Does nothing if the value is <= current capacity.
     void preallocateTables(uint32_t classAndModulesSize, uint32_t methodsSize, uint32_t fieldsSize,
                            uint32_t typeParametersSize, uint32_t typeMembersSize, uint32_t utf8NameSize,

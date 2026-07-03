@@ -1007,6 +1007,19 @@ void GlobalState::computeLinearization() {
     }
 }
 
+void GlobalState::computeLinearization(absl::Span<const ClassOrModuleRef> affectedClasses) {
+    Timer timer(this->tracer(), "resolver.compute_linearization.partial");
+
+    // Same fixed point as the full pass (`computeClassLinearization` is memoized on
+    // `isLinearizationComputed` and recurses into superClass + mixins), but seeded from only the
+    // affected closure. Every ancestor a reached class needs is either already linearized (kept
+    // verbatim) or itself in `affectedClasses` (recomputed). See the header for the soundness
+    // precondition on `affectedClasses`.
+    for (auto ref : affectedClasses) {
+        computeClassLinearization(*this, ref);
+    }
+}
+
 void GlobalState::preallocateTables(uint32_t classAndModulesSize, uint32_t methodsSize, uint32_t fieldsSize,
                                     uint32_t typeParametersSize, uint32_t typeMembersSize, uint32_t utf8NameSize,
                                     uint32_t constantNameSize, uint32_t uniqueNameSize) {
