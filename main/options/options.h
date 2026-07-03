@@ -233,9 +233,14 @@ struct Options {
     uint32_t reserveConstantNameTableCapacity = 0;
     uint32_t reserveUniqueNameTableCapacity = 0;
 
-    /* The maximum number of files that are permitted to typecheck on the fast path concurrently. Not exposed on CLI.
-     * Placed on Options for convenience so tests can override. */
-    uint32_t lspMaxFilesOnFastPath = 50;
+    /* The maximum number of files (edited plus downstream fan-out) permitted to typecheck on the fast path. Exposed via
+     * the `--lsp-max-files-on-fast-path` PERFORMANCE tuning flag (alongside the reserve-*-table-capacity knobs) for
+     * site tuning; also placed on Options so tests can override it. Raised from the original 50 to 256 based on a
+     * measured fan-out breakeven sweep (see commit): at repo scale the slow-path fence-to-diagnostics latency is
+     * ~180ms (full-retypecheck span ~700ms) regardless of fan-out, while a fan-out-N fast path costs ~6ms +
+     * ~0.04ms/file, so the two only break even in the thousands of files. 256 caps the worst-case non-cancelable
+     * fast-path wall (~30ms at fan-out 255) well under 1/3 of the slow-path wall it replaces. */
+    uint32_t lspMaxFilesOnFastPath = 256;
     /* The maximum number of errors to report to the client when in LSP mode. Prevents editor UI slowdown
      * related to large error lists. 0 means no limit. */
     uint32_t lspErrorCap = 1000;

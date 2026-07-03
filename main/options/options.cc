@@ -599,6 +599,12 @@ buildOptions(const vector<pipeline::semantic_extension::SemanticExtensionProvide
     options.add_options(section)(
         "reserve-unique-name-table-capacity", "Preallocate <n> slots in the unique name table",
         cxxopts::value<uint32_t>()->default_value(fmt::format("{}", empty.reserveUniqueNameTableCapacity)), "<n>");
+    options.add_options(section)(
+        "lsp-max-files-on-fast-path",
+        "In LSP mode, the maximum number of files (edited plus downstream fan-out) permitted to typecheck on the fast "
+        "path. Edits whose fan-out exceeds <n> fall back to the slow path. Tuning knob; the fast path is not "
+        "cancelable, so raising this trades slow-path fallback for longer non-preemptible fast paths.",
+        cxxopts::value<uint32_t>()->default_value(fmt::format("{}", empty.lspMaxFilesOnFastPath)), "<n>");
     // }}}
 
     // ----- STRIPE PACKAGES ---------------------------------------------- {{{
@@ -1228,6 +1234,7 @@ void readOptions(Options &opts,
         opts.reserveFieldTableCapacity = raw["reserve-field-table-capacity"].as<uint32_t>();
         opts.reserveTypeParameterTableCapacity = raw["reserve-type-argument-table-capacity"].as<uint32_t>();
         opts.reserveTypeMemberTableCapacity = raw["reserve-type-member-table-capacity"].as<uint32_t>();
+        opts.lspMaxFilesOnFastPath = raw["lsp-max-files-on-fast-path"].as<uint32_t>();
         opts.uniquelyDefinedBehavior = raw["uniquely-defined-behavior"].as<bool>();
         opts.cacheSensitiveOptions.sorbetPackages =
             raw["sorbet-packages"].as<bool>() || raw["stripe-packages"].as<bool>();
