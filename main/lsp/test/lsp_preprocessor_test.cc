@@ -12,6 +12,7 @@
 #include "core/lsp/PreemptionTaskManager.h"
 #include "core/lsp/TypecheckEpochManager.h"
 #include "core/packages/Stratum.h"
+#include "main/lsp/LSPIndexer.h"
 #include "main/lsp/LSPLoop.h"
 #include "main/lsp/LSPOutput.h"
 #include "main/lsp/LSPTask.h"
@@ -21,6 +22,7 @@
 #include "test/helpers/MockFileSystem.h"
 #include "test/helpers/lsp.h"
 #include <climits>
+#include <functional>
 #include <memory>
 
 using namespace std;
@@ -132,7 +134,111 @@ public:
     }
 };
 
+// Minimal LSPTask stand-in that reproduces only the preemption-relevant virtual profile of a real task
+// (skippableForPreemption / canPreempt / reorderSafeForPreemption), so that the LSPIndexer::firstPreemptibleIndex
+// scheduling predicate can be unit-tested without constructing real request/notification tasks and their params.
+class FakePreemptionTask final : public LSPTask {
+    const bool skippable;
+    const bool preemptible;
+    const bool reorderSafe;
+
+public:
+    FakePreemptionTask(const LSPConfiguration &config, LSPMethod method, bool skippable, bool preemptible,
+                       bool reorderSafe)
+        : LSPTask(config, method), skippable(skippable), preemptible(preemptible), reorderSafe(reorderSafe) {}
+
+    bool skippableForPreemption() const override {
+        return skippable;
+    }
+    bool canPreempt(const LSPIndexer &) const override {
+        return preemptible;
+    }
+    bool reorderSafeForPreemption() const override {
+        return reorderSafe;
+    }
+    void run(LSPTypecheckerDelegate &) override {}
+};
+
+// Mirrors ReferencesTask: read-only (reorder-safe) but cannot itself preempt, so it is skipped over.
+unique_ptr<LSPTask> fakeSkippableRead(const LSPConfiguration &config) {
+    return make_unique<FakePreemptionTask>(config, LSPMethod::TextDocumentReferences, /*skippable*/ true,
+                                           /*preemptible*/ false, /*reorderSafe*/ true);
+}
+// Mirrors HoverTask (any LSPRequestTask): a read-only request that can preempt.
+unique_ptr<LSPTask> fakeReorderSafeRead(const LSPConfiguration &config) {
+    return make_unique<FakePreemptionTask>(config, LSPMethod::TextDocumentHover, /*skippable*/ false,
+                                           /*preemptible*/ true, /*reorderSafe*/ true);
+}
+// Mirrors DidChangeConfigurationTask: preemptible, but state-mutating with INDEX-phase work, so NOT reorder-safe.
+unique_ptr<LSPTask> fakeMutatingPreemptible(const LSPConfiguration &config) {
+    return make_unique<FakePreemptionTask>(config, LSPMethod::WorkspaceDidChangeConfiguration, /*skippable*/ false,
+                                           /*preemptible*/ true, /*reorderSafe*/ false);
+}
+
 } // namespace
+
+TEST_CASE("FirstPreemptibleIndexNeverHoistsAMutatorAheadOfASkippedRead") {
+    auto config = makeConfig();
+    LSPIndexer indexer(config, makeGS(), nullptr);
+
+    auto make = [](std::initializer_list<std::function<unique_ptr<LSPTask>()>> factories) {
+        TaskQueue::QueueType tasks;
+        for (auto &f : factories) {
+            tasks.push_back(f());
+        }
+        return tasks;
+    };
+    auto skippableRead = [&]() { return fakeSkippableRead(*config); };
+    auto reorderSafeRead = [&]() { return fakeReorderSafeRead(*config); };
+    auto mutatingPreemptible = [&]() { return fakeMutatingPreemptible(*config); };
+
+    // The regression the review flagged: a preemptible-but-state-mutating task (e.g. workspace/didChangeConfiguration)
+    // queued behind a skipped read-only request (textDocument/references) must NOT be hoisted ahead of it to preempt
+    // the slow path -- that would reorder a state mutation past an earlier read, which does not commute.
+    {
+        auto tasks = make({skippableRead, mutatingPreemptible});
+        CHECK_EQ(indexer.firstPreemptibleIndex(tasks), tasks.size());
+        CHECK_FALSE(indexer.preemptionPossible(tasks));
+        CHECK_EQ(indexer.firstPreemptibleTask(tasks), nullptr);
+    }
+
+    // The win this change exists to deliver is preserved: a read-only request behind a skipped read IS hoisted.
+    {
+        auto tasks = make({skippableRead, reorderSafeRead});
+        CHECK_EQ(indexer.firstPreemptibleIndex(tasks), 1);
+        CHECK(indexer.preemptionPossible(tasks));
+        CHECK_EQ(indexer.firstPreemptibleTask(tasks), tasks[1].get());
+    }
+
+    // A mutating skipped-read prefix does not confuse the scan; the first read behind it is still the hoist target.
+    {
+        auto tasks = make({skippableRead, skippableRead, reorderSafeRead});
+        CHECK_EQ(indexer.firstPreemptibleIndex(tasks), 2);
+    }
+
+    // With a mutator interposed, nothing is hoisted (the mutator at `start` blocks, and is not itself hoisted).
+    {
+        auto tasks = make({skippableRead, mutatingPreemptible, reorderSafeRead});
+        CHECK_EQ(indexer.firstPreemptibleIndex(tasks), tasks.size());
+    }
+
+    // The gate only applies once we have skipped a read: a preemptible task at the HEAD still preempts, exactly as
+    // before this change (a didChangeConfiguration at the queue head preempting a slow path is pre-existing behavior).
+    {
+        auto tasks = make({mutatingPreemptible});
+        CHECK_EQ(indexer.firstPreemptibleIndex(tasks), 0);
+    }
+    {
+        auto tasks = make({reorderSafeRead});
+        CHECK_EQ(indexer.firstPreemptibleIndex(tasks), 0);
+    }
+
+    // Nothing but skippable reads: nothing to preempt.
+    {
+        auto tasks = make({skippableRead});
+        CHECK_EQ(indexer.firstPreemptibleIndex(tasks), tasks.size());
+    }
+}
 
 TEST_CASE("IgnoresWatchmanUpdatesFromOpenFiles") {
     auto opts = makeOptions("");

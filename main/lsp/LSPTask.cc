@@ -245,6 +245,10 @@ LSPTask::Phase LSPRequestTask::finalPhase() const {
     return Phase::RUN;
 }
 
+bool LSPRequestTask::reorderSafeForPreemption() const {
+    return true;
+}
+
 bool LSPRequestTask::cancel(const MessageId &id) {
     if (this->id.equals(id)) {
         if (latencyTimer) {
@@ -273,6 +277,10 @@ bool LSPTask::canPreempt(const LSPIndexer &indexer) const {
 }
 
 bool LSPTask::skippableForPreemption() const {
+    return false;
+}
+
+bool LSPTask::reorderSafeForPreemption() const {
     return false;
 }
 

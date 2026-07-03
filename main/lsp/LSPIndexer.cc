@@ -473,9 +473,13 @@ size_t LSPIndexer::firstPreemptibleIndex(const TaskQueue::QueueType &tasks) cons
         return size;
     }
 
-    // Never reorder a state-mutating edit ahead of the read-only requests we skipped over. (When we did not skip
-    // anything, an edit at the head is handled by the run-of-preemptible-tasks logic below, exactly as before.)
-    if (skipped && dynamic_cast<SorbetWorkspaceEditTask *>(tasks[start].get()) != nullptr) {
+    // Only hoist a task ahead of the read-only requests we skipped over if it is itself a read-only request that
+    // neither mutates state nor performs INDEX-phase work -- reordering two such reads is observationally equivalent
+    // to a serial execution. Anything else (a workspace edit, a configuration change, indexer/typechecker
+    // initialization, ...) mutates state, so reordering it ahead of an earlier read would not commute; leave it in
+    // place and defer to normal in-order processing / slow-path edit promotion. (When we did not skip anything, an
+    // edit at the head is handled by the run-of-preemptible-tasks logic below, exactly as before.)
+    if (skipped && !tasks[start]->reorderSafeForPreemption()) {
         return size;
     }
 

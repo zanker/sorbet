@@ -83,6 +83,14 @@ public:
     // LSPIndexer::firstPreemptibleIndex.
     virtual bool skippableForPreemption() const;
 
+    // If `true`, this task may be hoisted ahead of a leading run of skipped read-only requests (see
+    // skippableForPreemption) and scheduled to preempt the running slow path. Only safe for read-only requests that
+    // neither mutate state nor perform any INDEX-phase work, so that reordering this task ahead of the earlier reads
+    // it is hoisted over is observationally equivalent to some serial execution (two reads commute). Defaults to
+    // `false` so that a state-mutating task (an edit, a configuration change, indexer/typechecker initialization, ...)
+    // is never reordered ahead of an earlier read. See LSPIndexer::firstPreemptibleIndex.
+    virtual bool reorderSafeForPreemption() const;
+
     // Returns the phase at which the task is complete. Some tasks only need to interface with the preprocessor or the
     // indexer. The default implementation returns RUN.
     virtual Phase finalPhase() const;
@@ -121,6 +129,11 @@ public:
 
     // Requests cannot override this method, as runRequest must be run (and it only runs during the RUN phase).
     Phase finalPhase() const override;
+
+    // Every LSP request is a read-only query: it responds by reading committed state (via runRequest) and never
+    // mutates GlobalState or performs INDEX-phase work (requests do not override index()). It is therefore always safe
+    // to reorder a request ahead of an earlier read that was skipped for preemption. See reorderSafeForPreemption.
+    bool reorderSafeForPreemption() const override;
 
     bool cancel(const MessageId &id) override;
 
