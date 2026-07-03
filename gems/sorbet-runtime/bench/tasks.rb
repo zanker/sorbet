@@ -17,6 +17,7 @@ require_relative 'validation'
 require_relative 'deep_clone'
 require_relative 'typecheck'
 require_relative 'typecheck_kwargs_splat'
+require_relative 'typecheck_slow_shapes'
 require_relative 'enum'
 require_relative 'with'
 
@@ -79,6 +80,10 @@ namespace :bench do
 
   task :typecheck_kwargs_splat do
     SorbetBenchmarks::TypecheckKwargsSplat.run
+  end
+
+  task :typecheck_slow_shapes do
+    SorbetBenchmarks::TypecheckSlowShapes.run
   end
 
   task :tutils do
