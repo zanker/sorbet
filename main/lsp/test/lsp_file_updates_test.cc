@@ -77,8 +77,13 @@ shared_ptr<LSPConfiguration> makeAffConfig(const options::Options &opts) {
 struct Hierarchy {
     unique_ptr<core::GlobalState> gs;
     core::FileRef fa, fb, fc, fe, fUseB, fUseC, fUseE, fAlias, fUseAlias;
-    core::ClassOrModuleRef M, A, B, C, E;
-    core::WithoutUniqueNameHash hA, hB, hC, hE, hAliasA;
+    // Type-alias and enum-value-alias fixtures (holes 4/5 and hole 3):
+    //   P2TypeAlias = T.type_alias { P2A }        (fTAlias)  -> use_talias.rb references P2TypeAlias
+    //   class P2Enum; class P2Val < P2Enum; Val = <P2Val>   (fEnum, the enum + its per-value class)
+    //   P2ValAlias = P2Enum::Val                  (fEnumAlias) -> use_enum_alias.rb refs P2ValAlias
+    core::FileRef fTAlias, fUseTAlias, fEnum, fEnumAlias, fUseEnumAlias;
+    core::ClassOrModuleRef M, A, B, C, E, Enum, Val;
+    core::WithoutUniqueNameHash hA, hB, hC, hE, hAliasA, hEnum, hTypeAlias, hValAlias;
 };
 
 Hierarchy buildHierarchy() {
@@ -108,6 +113,11 @@ Hierarchy buildHierarchy() {
     h.fUseE = mk("use_e.rb");
     h.fAlias = mk("alias.rb");
     h.fUseAlias = mk("use_alias.rb");
+    h.fTAlias = mk("talias.rb");
+    h.fUseTAlias = mk("use_talias.rb");
+    h.fEnum = mk("enum.rb");
+    h.fEnumAlias = mk("enum_alias.rb");
+    h.fUseEnumAlias = mk("use_enum_alias.rb");
 
     auto nM = gs.enterNameConstant("P2M");
     auto nA = gs.enterNameConstant("P2A");
@@ -141,6 +151,37 @@ Hierarchy buildHierarchy() {
     aliasA.data(gs)->resultType = core::make_type<core::AliasType>(core::SymbolRef(h.A));
     h.hAliasA = core::WithoutUniqueNameHash(gs, nAliasA);
 
+    // P2TypeAlias = T.type_alias { P2A }: a static field flagged isStaticFieldTypeAlias whose
+    // resultType IS the aliased type (ClassType(P2A)) — NOT an AliasType, so isClassAlias() is false
+    // and the pre-fix constant-alias index skipped it. A file typing `x: P2TypeAlias` records the
+    // P2TypeAlias name hash, never P2A.
+    auto nTypeAlias = gs.enterNameConstant("P2TypeAlias");
+    auto typeAlias = gs.enterStaticFieldSymbol(core::Loc(h.fTAlias, 0, 0), core::Symbols::root(), nTypeAlias);
+    typeAlias.data(gs)->flags.isStaticFieldTypeAlias = true;
+    typeAlias.data(gs)->resultType = core::make_type<core::ClassType>(h.A);
+    h.hTypeAlias = core::WithoutUniqueNameHash(gs, nTypeAlias);
+
+    // Enum shape: class P2Enum; class P2Val < P2Enum (the per-value singleton subclass); the enum
+    // value constant P2Enum::Val is a static field typed ClassType(P2Val). P2ValAlias = P2Enum::Val
+    // is an AliasType chain that bottoms out at that static field (NOT a class) — the pre-fix index
+    // returned noClassOrModule for it.
+    auto nEnum = gs.enterNameConstant("P2Enum");
+    auto nValClass = gs.enterNameConstant("P2Val");
+    h.Enum = gs.enterClassSymbol(core::Loc(h.fEnum, 0, 0), core::Symbols::root(), nEnum);
+    h.Val = gs.enterClassSymbol(core::Loc(h.fEnum, 0, 0), core::Symbols::root(), nValClass);
+    h.Enum.data(gs)->setSuperClass(core::Symbols::Object());
+    h.Val.data(gs)->setSuperClass(h.Enum);
+    h.hEnum = core::WithoutUniqueNameHash(gs, nEnum);
+
+    auto nValConst = gs.enterNameConstant("Val");
+    auto valConst = gs.enterStaticFieldSymbol(core::Loc(h.fEnum, 0, 0), h.Enum, nValConst);
+    valConst.data(gs)->resultType = core::make_type<core::ClassType>(h.Val);
+
+    auto nValAlias = gs.enterNameConstant("P2ValAlias");
+    auto valAlias = gs.enterStaticFieldSymbol(core::Loc(h.fEnumAlias, 0, 0), core::Symbols::root(), nValAlias);
+    valAlias.data(gs)->resultType = core::make_type<core::AliasType>(core::SymbolRef(valConst));
+    h.hValAlias = core::WithoutUniqueNameHash(gs, nValAlias);
+
     auto setUsages = [&](core::FileRef fref, vector<core::WithoutUniqueNameHash> names) {
         core::WithoutUniqueNameHash::sortAndDedupe(names);
         auto hash = make_unique<core::FileHash>();
@@ -160,6 +201,13 @@ Hierarchy buildHierarchy() {
     setUsages(h.fc, {h.hC});
     setUsages(h.fe, {h.hE});
     setUsages(h.fAlias, {h.hA}); // the alias definition names P2A (the RHS)
+    // use_talias.rb references P2A ONLY through the type alias: records P2TypeAlias, never P2A.
+    setUsages(h.fUseTAlias, {h.hTypeAlias});
+    setUsages(h.fTAlias, {h.hA}); // the type-alias body names P2A
+    // use_enum_alias.rb references the enum ONLY through the value alias: records P2ValAlias.
+    setUsages(h.fUseEnumAlias, {h.hValAlias});
+    setUsages(h.fEnum, {h.hEnum});
+    setUsages(h.fEnumAlias, {h.hEnum}); // the value-alias body names P2Enum (P2Enum::Val)
 
     return h;
 }
@@ -396,6 +444,44 @@ TEST_CASE("ComputeAffectedSetReachesReExportedConstantUsers") {
     // Unrelated subtree still untouched.
     CHECK_FALSE(contains(result.files, h.fUseE));
     CHECK_FALSE(contains(result.files, h.fe));
+}
+
+// Type-alias edge (holes 4/5): editing a class must pull in files that reference it ONLY through a
+// `T.type_alias { A }` field. Such a field has isClassAlias()==false (its resultType is the aliased
+// type, not an AliasType), so the pre-fix constant-alias index skipped it; the alias's name is now
+// folded onto every class its aliased type references.
+TEST_CASE("ComputeAffectedSetReachesTypeAliasUsers") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    // Edit a.rb (defines P2A). use_talias.rb names only P2TypeAlias, so neither the one-hop fan-out
+    // over {P2A} nor the ancestor BFS reaches it — only the type-alias fold does.
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fa}, {h.hA}, {h.A});
+
+    CHECK_FALSE(result.exceededCap);
+    CHECK(contains(result.files, h.fa));         // seed (edited)
+    CHECK(contains(result.files, h.fUseTAlias)); // references P2A only via T.type_alias  <-- the fix
+    CHECK_FALSE(contains(result.files, h.fUseE));
+}
+
+// Enum-value-alias edge (hole 3): editing an enum must pull in files that match on its values ONLY
+// through value-constant aliases (`V = SomeEnum::Value`). The alias is an AliasType chain that
+// bottoms out at a static field (not a class), which the pre-fix index dropped; it is now folded
+// onto both the value's singleton subclass (reached from the enum in the ancestor BFS) and the
+// enum that owns the value constant.
+TEST_CASE("ComputeAffectedSetReachesEnumValueAliasUsers") {
+    auto h = buildHierarchy();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    // Edit enum.rb (defines P2Enum). use_enum_alias.rb names only P2ValAlias.
+    auto result = LSPFileUpdates::computeAffectedSet(*h.gs, *config, {h.fEnum}, {h.hEnum}, {h.Enum});
+
+    CHECK_FALSE(result.exceededCap);
+    CHECK(contains(result.files, h.fEnum));         // seed (edited)
+    CHECK(contains(result.files, h.fUseEnumAlias)); // matches enum only via value alias  <-- the fix
+    CHECK_FALSE(contains(result.files, h.fUseE));
 }
 
 // The hard cap: an affected set larger than k * lspMaxFilesOnFastPath signals the full-slow-path

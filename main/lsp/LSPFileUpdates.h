@@ -116,14 +116,28 @@ public:
     // files that DEFINE them, and folds their names into the fan-out so files that merely USE a
     // subclass are reached too.
     //
-    // Soundness — empirically gated on the §8 falsification corpus (see
+    // Edit classes covered by a precise EDGE (the affected set contains the diverging file):
+    //   - ancestor / mixin back-edges (B2): subclass-using and mixin-using files.
+    //   - class-alias / re-export edges (`AliasB = A`, `module M; X = A; end`): files that
+    //     reference the class only through the alias (folded via the alias reverse-index).
+    //   - type-alias edges (`T = T.type_alias { A }`): files that type `x: T` and dispatch on it —
+    //     the alias's name is folded onto every class its aliased type references.
+    //   - enum-value / value-constant alias edges (`V = SomeEnum::Value`): an exhaustive `case`
+    //     over the enum through such value-aliases is folded onto the enum (and its per-value
+    //     singleton subclass), so gaining/losing an enum value reaches the matcher.
+    //   - classes REOPENED in a file that (in prevGS) held no loc for them: rooted by changedNames
+    //     (`computeAffectedSetForSlowPath`) so the ancestor BFS + alias fold fire for them.
+    //
+    // Soundness — empirically gated on the §8 + harden falsification corpora (see
     // scratchpad/audit/run_containment.rb): the returned set is a SUPERSET of every file whose
     // name/resolve-phase output changes, i.e. it is sound for *resolve* reuse. It deliberately does
     // NOT close over indirect resolved-type inference edges (blocker B3, e.g. `x.m.n` where the
-    // shape of `m`'s return type changed and the caller never names it): that reverse-type closure
-    // is not transitively cheap, so a caller that wants to reuse prior *typecheck* results must
-    // still re-typecheck the whole workspace (the documented B3 fallback). The one §8 case not
-    // covered by the ancestor closure — `indirect_type_dependency` — is exactly this B3 edge.
+    // shape of `m`'s return type changed and the caller never names it, nor any of its aliases):
+    // that reverse-type closure is not transitively cheap, so a caller that wants to reuse prior
+    // *typecheck* results must still re-typecheck the whole workspace (the documented B3 fallback).
+    // The one §8 case not covered — `indirect_type_dependency` — is exactly this B3 edge. When the
+    // affected set cannot be bounded (exceeds k * lspMaxFilesOnFastPath), `exceededCap` signals the
+    // sound full-slow-path fallback.
     //
     // Phase 2 is BEHAVIOR-NEUTRAL: this is computed alongside the existing fast/slow decision and
     // does not (yet) change it or any diagnostics. Wiring it into the slow path is Phase 4.
@@ -144,11 +158,10 @@ public:
     //   - changedSymbols: the classes/modules whose shape may have changed (roots of the reverse
     //                     ancestry walk); a sound over-approximation is "every class defined in an
     //                     edited file".
-    static ComputeAffectedSetResult
-    computeAffectedSet(const core::GlobalState &prevGS, const LSPConfiguration &config,
-                       const std::vector<core::FileRef> &changedFiles,
-                       const std::vector<core::WithoutUniqueNameHash> &changedNames,
-                       const std::vector<core::ClassOrModuleRef> &changedSymbols);
+    static ComputeAffectedSetResult computeAffectedSet(const core::GlobalState &prevGS, const LSPConfiguration &config,
+                                                       const std::vector<core::FileRef> &changedFiles,
+                                                       const std::vector<core::WithoutUniqueNameHash> &changedNames,
+                                                       const std::vector<core::ClassOrModuleRef> &changedSymbols);
 
     // Slow-path glue: derives (changedFiles, changedNames, changedSymbols) from `updates` against
     // the previous resolved GlobalState `prevGS`, then calls `computeAffectedSet`. Intended to run

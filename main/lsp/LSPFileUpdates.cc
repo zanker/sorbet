@@ -1,6 +1,7 @@
 #include "main/lsp/LSPFileUpdates.h"
 #include "common/sort/sort.h"
 #include "core/core.h"
+#include <algorithm>
 #include <cstdlib>
 
 using namespace std;
@@ -249,6 +250,91 @@ const UnorderedMap<core::FileRef, shared_ptr<core::File>> EMPTY_CONST_MAP;
 // Matches the `2 *` short-circuit already used by fastPathFilesToTypecheck.
 constexpr size_t AFFECTED_SET_CAP_MULTIPLIER = 2;
 
+// Depth bound for collectReferencedClasses. A resolved type is a shallow tree; this only guards
+// against a pathological cycle reached through an AliasType -> static-field -> resultType hop.
+constexpr int COLLECT_CLASSES_MAX_DEPTH = 32;
+
+// Append every ClassOrModuleRef structurally referenced by `type` to `out` (bounded by `depth`).
+//
+// Used to fold alias-like static fields — `T.type_alias { A }` fields and enum-value / value-constant
+// aliases (`V = SomeEnum::Value`) — back onto the class(es) whose resolved shape they depend on. A
+// file that references an affected class ONLY through such a field writes the field's name, not the
+// class's, so it is invisible to both the ancestor BFS (a static field is not a class edge) and the
+// one-hop name fan-out; mapping the field to its referenced classes lets the alias-index fold reach
+// it. Over-collecting is SOUND (it only widens the affected set); under-collecting is a containment
+// miss, so every composite/proxy kind a type_alias or enum-value type can hold is covered.
+void collectReferencedClasses(const core::GlobalState &gs, const core::TypePtr &type,
+                              vector<core::ClassOrModuleRef> &out, int depth) {
+    if (!type || depth <= 0) {
+        return;
+    }
+    switch (type.tag()) {
+        case core::TypePtr::Tag::ClassType:
+            out.push_back(core::cast_type_nonnull<core::ClassType>(type).symbol);
+            break;
+        case core::TypePtr::Tag::AppliedType: {
+            const auto &app = core::cast_type_nonnull<core::AppliedType>(type);
+            out.push_back(app.klass);
+            for (const auto &targ : app.targs) {
+                collectReferencedClasses(gs, targ, out, depth - 1);
+            }
+            break;
+        }
+        case core::TypePtr::Tag::OrType: {
+            const auto &o = core::cast_type_nonnull<core::OrType>(type);
+            collectReferencedClasses(gs, o.left, out, depth - 1);
+            collectReferencedClasses(gs, o.right, out, depth - 1);
+            break;
+        }
+        case core::TypePtr::Tag::AndType: {
+            const auto &a = core::cast_type_nonnull<core::AndType>(type);
+            collectReferencedClasses(gs, a.left, out, depth - 1);
+            collectReferencedClasses(gs, a.right, out, depth - 1);
+            break;
+        }
+        case core::TypePtr::Tag::TupleType: {
+            const auto &t = core::cast_type_nonnull<core::TupleType>(type);
+            for (const auto &elem : t.elems) {
+                collectReferencedClasses(gs, elem, out, depth - 1);
+            }
+            break;
+        }
+        case core::TypePtr::Tag::ShapeType: {
+            const auto &s = core::cast_type_nonnull<core::ShapeType>(type);
+            for (const auto &val : s.values) {
+                collectReferencedClasses(gs, val, out, depth - 1);
+            }
+            break;
+        }
+        case core::TypePtr::Tag::MetaType: {
+            const auto &m = core::cast_type_nonnull<core::MetaType>(type);
+            collectReferencedClasses(gs, m.wrapped, out, depth - 1);
+            break;
+        }
+        case core::TypePtr::Tag::AliasType: {
+            auto sym = core::cast_type_nonnull<core::AliasType>(type).symbol;
+            if (!sym.exists()) {
+                break;
+            }
+            if (sym.isClassOrModule()) {
+                out.push_back(sym.asClassOrModuleRef());
+            } else if (sym.isFieldOrStaticField()) {
+                collectReferencedClasses(gs, sym.resultType(gs), out, depth - 1);
+            }
+            break;
+        }
+        default:
+            // A literal type (`:sym`, `"str"`, `1`) is a proxy over its class (Symbol/String/…):
+            // fold that class so the over-approximation stays airtight even for a literal-typed
+            // position. Type variables / self types / unresolved / untyped carry no concrete
+            // reopened-hierarchy class, so they contribute nothing.
+            if (core::is_proxy_type(type)) {
+                collectReferencedClasses(gs, type.underlying(gs), out, depth - 1);
+            }
+            break;
+    }
+}
+
 } // namespace
 
 LSPFileUpdates::FastPathFilesToTypecheckResult
@@ -257,11 +343,9 @@ LSPFileUpdates::fastPathFilesToTypecheck(const core::GlobalState &gs, const LSPC
     return fastPathFilesToTypecheck(gs, config, updatedFiles, EMPTY_CONST_MAP);
 }
 
-LSPFileUpdates::ComputeAffectedSetResult
-LSPFileUpdates::computeAffectedSet(const core::GlobalState &prevGS, const LSPConfiguration &config,
-                                   const vector<core::FileRef> &changedFiles,
-                                   const vector<core::WithoutUniqueNameHash> &changedNames,
-                                   const vector<core::ClassOrModuleRef> &changedSymbols) {
+LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSet(
+    const core::GlobalState &prevGS, const LSPConfiguration &config, const vector<core::FileRef> &changedFiles,
+    const vector<core::WithoutUniqueNameHash> &changedNames, const vector<core::ClassOrModuleRef> &changedSymbols) {
     Timer timeit(config.logger, "compute_affected_set");
     ComputeAffectedSetResult result;
 
@@ -301,48 +385,93 @@ LSPFileUpdates::computeAffectedSet(const core::GlobalState &prevGS, const LSPCon
         }
     }
 
-    // ---- Constant-alias / re-export (dealias) back-edges -------------------------------------
-    // A class alias (`AliasB = A`, a re-exported constant) is a static field whose resultType is an
-    // AliasType — NOT a class edge — so neither the reverse ancestor BFS above nor the one-hop name
-    // fan-out over A's own name reaches a file that references A ONLY through the alias: that file
-    // writes the token `AliasB`, never `A`, and does not subclass A. But the resolver dealiases such
-    // references before applying every name/resolve-phase check (type_syntax.cc: `maybeAliased.
-    // dealias`, e.g. the generic-arity 5045 error), so any resolver-phase property of A propagates
-    // to alias users invisibly. Build a reverse index target-class -> alias name hashes; when a
-    // class in the affected closure is an alias target, fold the alias's own name into the fan-out
-    // so files that reference it through the alias are caught. Alias chains (`C = B = A`) collapse
-    // to their ultimate class target, so every link is indexed under A.
+    // ---- Alias / re-export back-edges (constant, type, and enum-value aliases) ----------------
+    // An alias-like static field references a class WITHOUT the referencing file writing the class's
+    // token — neither the reverse ancestor BFS (a static field is not a class edge) nor the one-hop
+    // fan-out over the class's own name reaches a file that consumes the class ONLY through the
+    // alias. But the resolver dealiases such references before every name/resolve-phase check
+    // (type_syntax.cc: `maybeAliased.dealias`, e.g. the generic-arity 5045 error) and method
+    // dispatch resolves the alias's underlying type, so a resolver/hierarchy property of the target
+    // class propagates to alias users invisibly. Build a reverse index target-class -> alias name
+    // hashes; when a class in the affected closure is an alias target, fold the alias's own name
+    // into the fan-out so files that reference it through the alias are caught. Three alias shapes
+    // are indexed (the class-alias one closed by f4bf73e5d, plus the two below):
+    //   1. Class alias / re-export (`AliasB = A`, static field whose resultType is an AliasType to a
+    //      class): index under the ultimate class target, following chains (`C = B = A`).
+    //   2. Enum-value / value-constant alias (`V = SomeEnum::Value`, AliasType chain bottoming out
+    //      at a static field, e.g. a T::Enum value): index under the class(es) that field's
+    //      resultType represents (the enum's per-value singleton subclass, reached from the enum in
+    //      the ancestor BFS) AND under the field's owning class (the enum itself) — so an
+    //      exhaustive `case` over the enum through value-aliases is caught when the enum gains/loses
+    //      a value.
+    //   3. Type alias (`T = T.type_alias { A }`, isStaticFieldTypeAlias, resultType is the aliased
+    //      type): index under every class the aliased type references. This is the T.type_alias
+    //      analogue of (1) — a mixin/hierarchy change on A must reach files that type `x: T` and
+    //      dispatch on it.
     //
     // We deliberately do NOT call Field::dealias here: it emits a diagnostic (and returns untyped)
     // on a >depthLimit cycle, whereas computeAffectedSet must stay purely read-only on prevGS. The
     // bounded follow below matches dealiasWithDefault's AliasType walk minus the error emission (a
-    // chain that fails to bottom out at a class within the limit resolves to untyped in the real
-    // resolve, so it can never gain a 5045 and folding it is unnecessary).
+    // chain that fails to bottom out within the limit resolves to untyped in the real resolve, so it
+    // can never gain a 5045 and folding it is unnecessary).
     UnorderedMap<uint32_t, vector<core::WithoutUniqueNameHash>> aliasNamesByTargetClass;
-    auto dealiasToClass = [&prevGS](core::SymbolRef sym) -> core::ClassOrModuleRef {
+    // Follow an AliasType chain to the first non-AliasType symbol (a class, or a static field for an
+    // enum-value alias). Returns a non-existent ref on a cycle (exceeded hop limit).
+    auto followAliasChain = [&prevGS](core::SymbolRef sym) -> core::SymbolRef {
         for (int hops = 0; hops < 42; ++hops) {
+            if (!sym.exists()) {
+                return core::SymbolRef();
+            }
             const auto &rt = sym.resultType(prevGS);
             if (!core::isa_type<core::AliasType>(rt)) {
-                return sym.isClassOrModule() ? sym.asClassOrModuleRef() : core::ClassOrModuleRef();
+                return sym;
             }
             sym = core::cast_type_nonnull<core::AliasType>(rt).symbol;
         }
-        return core::ClassOrModuleRef();
+        return core::SymbolRef();
     };
+    vector<core::ClassOrModuleRef> aliasTargets; // reused scratch
     const uint32_t nFields = prevGS.fieldsUsed();
     for (uint32_t i = 1; i < nFields; ++i) {
         auto field = core::FieldRef(prevGS, i);
         auto data = field.dataAllowingNone(prevGS);
-        if (!data->flags.isStaticField || !data->isClassAlias() || !data->name.exists()) {
-            continue;
-        }
-        auto target = dealiasToClass(field);
-        if (!target.exists() || target.id() >= nClasses) {
+        if (!data->flags.isStaticField || !data->name.exists()) {
             continue;
         }
         auto nameHash = core::WithoutUniqueNameHash(prevGS, data->name);
-        if (nameHash.isDefined()) {
-            aliasNamesByTargetClass[target.id()].push_back(nameHash);
+        if (!nameHash.isDefined()) {
+            continue;
+        }
+
+        aliasTargets.clear();
+        if (data->isClassAlias()) {
+            // Cases (1) and (2): resultType is an AliasType. Follow the chain to its landing symbol.
+            auto landing = followAliasChain(field);
+            if (landing.exists()) {
+                if (landing.isClassOrModule()) {
+                    aliasTargets.push_back(landing.asClassOrModuleRef()); // (1) class alias
+                } else if (landing.isFieldOrStaticField()) {
+                    // (2) value-constant / enum-value alias: connect to the class(es) the aliased
+                    // value's type represents, plus the class that owns the value.
+                    collectReferencedClasses(prevGS, landing.resultType(prevGS), aliasTargets,
+                                             COLLECT_CLASSES_MAX_DEPTH);
+                    auto owner = landing.owner(prevGS);
+                    if (owner.isClassOrModule()) {
+                        aliasTargets.push_back(owner.asClassOrModuleRef());
+                    }
+                }
+            }
+        } else if (data->flags.isStaticFieldTypeAlias) {
+            // (3) type alias: resultType is the aliased type itself.
+            collectReferencedClasses(prevGS, data->resultType, aliasTargets, COLLECT_CLASSES_MAX_DEPTH);
+        } else {
+            continue; // ordinary static field: no alias edge.
+        }
+
+        for (auto target : aliasTargets) {
+            if (target.exists() && target.id() < nClasses) {
+                aliasNamesByTargetClass[target.id()].push_back(nameHash);
+            }
         }
     }
 
@@ -446,9 +575,9 @@ LSPFileUpdates::computeAffectedSet(const core::GlobalState &prevGS, const LSPCon
     return result;
 }
 
-LSPFileUpdates::ComputeAffectedSetResult
-LSPFileUpdates::computeAffectedSetForSlowPath(const core::GlobalState &prevGS, const LSPConfiguration &config,
-                                              const LSPFileUpdates &updates) {
+LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSetForSlowPath(const core::GlobalState &prevGS,
+                                                                                       const LSPConfiguration &config,
+                                                                                       const LSPFileUpdates &updates) {
     ComputeAffectedSetResult result;
 
     // A new file introduces symbols not present in `prevGS`; the affected set cannot be bounded
@@ -499,17 +628,37 @@ LSPFileUpdates::computeAffectedSetForSlowPath(const core::GlobalState &prevGS, c
     // one-hop name fan-out (empty roots) so the containment gate can prove that the ancestor closure
     // is load-bearing — the B2 cases (a subclass-using file that never names the edited class) go
     // uncontained without it. Used only by run_containment.rb --prove-bites.
+    //
+    // A class is a root if EITHER (a) it has a definition loc in an edited file, OR (b) its name is
+    // in changedNames. Case (b) catches a class REOPENED in a file that, in prevGS, held no loc for
+    // it — e.g. `class RT_A` first defined in def_a1.rb and reopened in the edited def_a2.rb to add
+    // a type_member. Such a class is not found by the loc scan (its prevGS locs predate the edit),
+    // but its name+shape enters changedNames via the retypecheckableSymbolHashes symmetric
+    // difference, so we root it by name. Rooting it makes the ancestor BFS and the alias-index fold
+    // fire for it (its subclasses / re-exports are otherwise silently missed). Over-rooting (a
+    // class that merely shares a name with a changed method/field) is a sound over-approximation.
     vector<core::ClassOrModuleRef> changedSymbols;
     const char *noAncestor = std::getenv("SORBET_LSP_AFFECTED_SET_NO_ANCESTOR");
     if (noAncestor == nullptr || noAncestor[0] == '\0') {
         const uint32_t nClasses = prevGS.classAndModulesUsed();
         for (uint32_t i = 1; i < nClasses; ++i) {
             auto klass = core::ClassOrModuleRef(prevGS, i);
-            for (auto loc : klass.data(prevGS)->locs()) {
+            auto data = klass.data(prevGS);
+            bool rooted = false;
+            for (auto loc : data->locs()) {
                 if (changedFileSet.contains(loc.file())) {
-                    changedSymbols.push_back(klass);
+                    rooted = true;
                     break;
                 }
+            }
+            if (!rooted && !changedNames.empty() && data->name.exists()) {
+                auto nameHash = core::WithoutUniqueNameHash(prevGS, data->name);
+                if (nameHash.isDefined() && std::binary_search(changedNames.begin(), changedNames.end(), nameHash)) {
+                    rooted = true;
+                }
+            }
+            if (rooted) {
+                changedSymbols.push_back(klass);
             }
         }
     }
