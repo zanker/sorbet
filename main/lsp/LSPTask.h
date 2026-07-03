@@ -75,6 +75,14 @@ public:
 
     virtual bool canPreempt(const LSPIndexer &) const;
 
+    // If `true`, the preemption scheduler may leave this task in place at the head of the task queue and instead
+    // schedule preemption for a preemptible task queued behind it, rather than letting this task force everything
+    // behind it to wait for the entire running slow path. Only safe for read-only requests that neither mutate state
+    // nor perform any INDEX-phase work (so that reordering a later read ahead of this one is observationally
+    // equivalent to some serial execution) and that cannot themselves preempt. Defaults to `false`. See
+    // LSPIndexer::firstPreemptibleIndex.
+    virtual bool skippableForPreemption() const;
+
     // Returns the phase at which the task is complete. Some tasks only need to interface with the preprocessor or the
     // indexer. The default implementation returns RUN.
     virtual Phase finalPhase() const;

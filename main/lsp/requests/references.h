@@ -17,6 +17,8 @@ public:
 
     bool canPreempt(const LSPIndexer &indexer) const override;
 
+    bool skippableForPreemption() const override;
+
     core::packages::Stratum preemptionStratum(FileStratumMapping info) const override;
 };
 

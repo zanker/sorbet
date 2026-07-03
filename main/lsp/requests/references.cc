@@ -19,6 +19,15 @@ bool ReferencesTask::canPreempt(const LSPIndexer &indexer) const {
     return false;
 }
 
+bool ReferencesTask::skippableForPreemption() const {
+    // References cannot preempt (see canPreempt) because it needs whole-workspace committed state, and so it would
+    // otherwise anchor the head of the queue and force every request behind it to wait for the entire slow path. But
+    // it is a read-only query that neither mutates state nor performs any INDEX-phase work, so a preemptible request
+    // queued behind it may be served ahead of it without changing any observable result. References itself still runs,
+    // in order, once the slow path completes.
+    return true;
+}
+
 namespace {
 
 core::SymbolRef findSym(const core::GlobalState &gs, const vector<core::NameRef> &fullName,

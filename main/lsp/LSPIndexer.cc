@@ -455,31 +455,57 @@ void LSPIndexer::updateConfigAndGsFromOptions(const DidChangeConfigurationParams
     }
 }
 
-bool LSPIndexer::preemptionPossible(const TaskQueue::QueueType &tasks) const {
-    if (tasks.empty()) {
-        return false;
+size_t LSPIndexer::firstPreemptibleIndex(const TaskQueue::QueueType &tasks) const {
+    const size_t size = tasks.size();
+
+    // Skip over a leading run of read-only, non-preemptible requests (e.g. textDocument/references) that may safely be
+    // left in place and served after the slow path completes. Skipping them lets a preemptible request queued behind
+    // them run now, instead of waiting for the entire slow path.
+    size_t start = 0;
+    bool skipped = false;
+    while (start < size && tasks[start]->skippableForPreemption()) {
+        start++;
+        skipped = true;
     }
 
-    auto cannotPreempt =
-        absl::c_find_if_not(tasks, [&indexer = *this](auto &task) { return task->canPreempt(indexer); });
-
-    // No tasks can preempt
-    if (cannotPreempt == tasks.begin()) {
-        return false;
+    // Empty queue, or nothing but skippable requests: nothing to preempt.
+    if (start == size) {
+        return size;
     }
 
-    // All tasks can preempt
-    if (cannotPreempt == tasks.end()) {
-        return true;
+    // Never reorder a state-mutating edit ahead of the read-only requests we skipped over. (When we did not skip
+    // anything, an edit at the head is handled by the run-of-preemptible-tasks logic below, exactly as before.)
+    if (skipped && dynamic_cast<SorbetWorkspaceEditTask *>(tasks[start].get()) != nullptr) {
+        return size;
     }
 
-    // If the first task that can't preempt is a workspace edit, return that preemption is no longer possible so that
+    // Find the first task at or after `start` that cannot preempt.
+    size_t cannotPreempt = start;
+    while (cannotPreempt < size && tasks[cannotPreempt]->canPreempt(*this)) {
+        cannotPreempt++;
+    }
+
+    // The first non-skippable task cannot itself preempt: there is no run of preemptible tasks to schedule here.
+    if (cannotPreempt == start) {
+        return size;
+    }
+
+    // If the first task that can't preempt is a workspace edit, report that no preemption should be scheduled so that
     // the main thread will move the slow path edit to the front of the queue and force a slow path cancellation.
-    if (dynamic_cast<SorbetWorkspaceEditTask *>(cannotPreempt->get())) {
-        return false;
+    if (cannotPreempt < size && dynamic_cast<SorbetWorkspaceEditTask *>(tasks[cannotPreempt].get()) != nullptr) {
+        return size;
     }
 
-    return true;
+    return start;
+}
+
+LSPTask *LSPIndexer::firstPreemptibleTask(const TaskQueue::QueueType &tasks) const {
+    const size_t index = firstPreemptibleIndex(tasks);
+    return index < tasks.size() ? tasks[index].get() : nullptr;
+}
+
+bool LSPIndexer::preemptionPossible(const TaskQueue::QueueType &tasks) const {
+    return firstPreemptibleIndex(tasks) < tasks.size();
 }
 
 } // namespace sorbet::realmain::lsp

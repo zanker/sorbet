@@ -112,8 +112,20 @@ public:
 
     void updateConfigAndGsFromOptions(const DidChangeConfigurationParams &options) const;
 
-    // Determines if it's possible for the head of the task queue to run during preemption.
+    // Determines if it's possible to schedule a preemption for some task in the queue during a running slow path.
     bool preemptionPossible(const TaskQueue::QueueType &tasks) const;
+
+    // Returns the index within `tasks` of the first task for which a preemption should be scheduled, or `tasks.size()`
+    // if none. This is normally the task at the head of the queue, but a leading run of read-only requests that cannot
+    // themselves preempt (see LSPTask::skippableForPreemption) is skipped over so that a preemptible request queued
+    // behind them is not forced to wait for the whole slow path. A state-mutating edit is never skipped over, and the
+    // pre-existing behavior of deferring to slow-path edit promotion is preserved.
+    size_t firstPreemptibleIndex(const TaskQueue::QueueType &tasks) const;
+
+    // The task selected by `firstPreemptibleIndex`, or nullptr if none. Both queue-scanning consumers (the processing
+    // thread's preemption gate/Await and the typechecker thread's PreemptionLoop) go through these two methods so that
+    // they always agree on which task, if any, is being preempted.
+    LSPTask *firstPreemptibleTask(const TaskQueue::QueueType &tasks) const;
 };
 
 } // namespace sorbet::realmain::lsp

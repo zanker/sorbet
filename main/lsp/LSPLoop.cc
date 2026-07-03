@@ -259,19 +259,33 @@ optional<unique_ptr<core::GlobalState>> LSPLoop::runLSP(shared_ptr<LSPInput> inp
                     }
                 }
 
-                // Before giving up the lock, check if the typechecker is running a slow path and if the task at the
-                // head of the queue can preempt. If it is, we may be able to schedule a preemption.
-                // Don't bother scheduling tasks to preempt that only need the indexer.
-                // N.B.: We check `canPreempt` last as it is mildly expensive for edits (it hashes the files)
+                // Before giving up the lock, check if the typechecker is running a slow path and if we can schedule a
+                // preemption for some task in the queue. Don't bother scheduling tasks to preempt that only need the
+                // indexer.
+                // N.B.: We check `canPreempt`/`firstPreemptibleTask` last as they are mildly expensive for edits (they
+                // hash the files).
                 auto &frontTask = taskQueue->tasks().front();
 
-                // If the task can preempt, we may be able to schedule a preemption. Don't bother scheduling tasks to
-                // preempt that only need the indexer.
-                // N.B.: We check `canPreempt` last as it is mildly expensive for edits (it hashes the files)
-                if (frontTask->finalPhase() == LSPTask::Phase::RUN && epochManager->getStatus().slowPathRunning &&
-                    frontTask->canPreempt(indexer)) {
+                LSPTask *preemptTask = nullptr;
+                if (frontTask->finalPhase() == LSPTask::Phase::RUN && epochManager->getStatus().slowPathRunning) {
+                    if (frontTask->canPreempt(indexer)) {
+                        // The task at the head of the queue can itself preempt the running slow path.
+                        preemptTask = frontTask.get();
+                    } else if (frontTask->skippableForPreemption()) {
+                        // The head of the queue is a read-only request that cannot preempt (e.g. references) and would
+                        // otherwise force every request behind it to wait for the entire slow path. Skip over it (and
+                        // any further such requests) and schedule preemption for the first preemptible task queued
+                        // behind them. The skipped requests still run, in order, once the slow path completes.
+                        auto *skipTarget = indexer.firstPreemptibleTask(taskQueue->tasks());
+                        if (skipTarget != nullptr && skipTarget->finalPhase() == LSPTask::Phase::RUN) {
+                            preemptTask = skipTarget;
+                        }
+                    }
+                }
+
+                if (preemptTask != nullptr) {
                     absl::Notification finished;
-                    string methodStr = convertLSPMethodToString(frontTask->method);
+                    string methodStr = convertLSPMethodToString(preemptTask->method);
                     auto scheduleToken = typecheckerCoord.trySchedulePreemption(finished, *taskQueue, indexer);
 
                     if (scheduleToken != nullptr) {

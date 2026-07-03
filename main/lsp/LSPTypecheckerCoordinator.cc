@@ -176,20 +176,26 @@ public:
             unique_ptr<LSPTask> task;
             {
                 absl::MutexLock lck(taskQueue.getMutex());
-                if (!indexer.preemptionPossible(taskQueue.tasks())) {
+                auto &tasks = taskQueue.tasks();
+                // Select the same task the processing thread's preemption gate/Await selected: normally the head of
+                // the queue, but possibly a task queued behind a leading run of read-only, non-preemptible requests
+                // (see LSPIndexer::firstPreemptibleIndex). Both sides go through this shared predicate under the task
+                // queue mutex so they always agree on what, if anything, is being preempted.
+                const size_t index = indexer.firstPreemptibleIndex(tasks);
+                if (index >= tasks.size()) {
                     break;
                 }
 
                 // If we haven't reached a stratum that's sufficient for running this task, indicate that preemption
                 // should be rescheduled for later.
-                auto neededStratum = taskQueue.tasks().front()->preemptionStratum(delegate.getFileStratumMapping());
+                auto neededStratum = tasks[index]->preemptionStratum(delegate.getFileStratumMapping());
                 if (currentStratum < neededStratum) {
                     result.setRescheduledStratum(neededStratum);
                     return result;
                 }
 
-                task = move(taskQueue.tasks().front());
-                taskQueue.tasks().pop_front();
+                task = move(tasks[index]);
+                tasks.erase(tasks.begin() + index);
 
                 {
                     Timer timeit(config.logger, "LSPTask::index");
