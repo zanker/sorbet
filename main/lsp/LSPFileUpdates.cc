@@ -531,6 +531,181 @@ bool changedFileDefinesClassAlias(const core::GlobalState &prevGS, const vector<
     return false;
 }
 
+// True iff `klass` is a payload (Sorbet-shipped) class/module: it has a definition loc in a payload
+// file. We check ALL locs (not just the primary) so that core roots reopened across payload rbis —
+// Object/BasicObject/Module/… — register as payload even if their first, synthetic loc is not.
+//
+// Two uses: (a) scoping the sealed/abstract cross-file guard (H2) to USER bases — a user edit cannot
+// soundly re-shape a payload sealed/abstract class, and payload abstract modules (e.g. T::Sig) are
+// mentioned pervasively; (b) the user-ancestor guard (predicate (3)) — a payload ancestor is present
+// in the per-file hashing GlobalState (which loads the payload), so a swap involving it is visible in
+// the class's own retypecheckable entry and caught by predicate (2); only USER ancestors stub out.
+bool classIsPayload(const core::GlobalState &prevGS, core::ClassOrModuleRef klass) {
+    for (auto loc : klass.data(prevGS)->locs()) {
+        if (loc.file().exists() && loc.file().data(prevGS).isPayload()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// True iff `klass` is `<root>` or a class in `<root>`'s singleton tower (T.class_of(<root>),
+// T.class_of(T.class_of(<root>)), …). Adding ANY top-level class mutates the member-name list of
+// every scope in this tower (the instance owner `<root>` gains the class; each singleton level gains
+// the class's corresponding singleton), so they ALL enter changedNames on a top-level add — the
+// benign owner-gained-a-member case. None can be reopened by user source to change its own shape, so
+// excluding them from predicates (2)/(3) is sound. A USER owner scope (e.g. a module a class is nested
+// under, or `T.class_of(C)` for an `extend`-target C) is NOT in this tower and still caps — so a
+// genuine reopen/shadow/extend is never hidden.
+bool isRootTowerScope(const core::GlobalState &prevGS, core::ClassOrModuleRef klass) {
+    for (int i = 0; i < 16 && klass.exists(); ++i) {
+        if (klass == core::Symbols::root()) {
+            return true;
+        }
+        auto attached = klass.data(prevGS)->attachedClass(prevGS);
+        if (!attached.exists()) {
+            return false; // reached a non-singleton that is not <root>
+        }
+        klass = attached; // ascend the singleton tower toward its attached instance class
+    }
+    return false;
+}
+
+// True iff `klass` has a USER (non-payload) direct ancestor: a non-payload superclass, a non-payload
+// mixin (include/prepend), or a non-payload mixin on its singleton class (extend). See predicate (3):
+// a user ancestor resolves to a shared stub in the per-file hashing GlobalState, so an edit can swap
+// one user ancestor for another without moving the class's own retypecheckable entry, escaping (2).
+// Only a class that ALREADY has a user ancestor is exposed to that swap, so this is the cap key.
+bool classHasUserAncestor(const core::GlobalState &prevGS, core::ClassOrModuleRef klass) {
+    auto isUser = [&prevGS](core::ClassOrModuleRef c) { return c.exists() && !classIsPayload(prevGS, c); };
+    auto data = klass.data(prevGS);
+    if (isUser(data->superClass())) {
+        return true;
+    }
+    for (auto mixin : data->mixins()) {
+        if (isUser(mixin)) {
+            return true;
+        }
+    }
+    auto singleton = data->lookupSingletonClass(prevGS);
+    if (singleton.exists()) {
+        for (auto mixin : singleton.data(prevGS)->mixins()) {
+            if (isUser(mixin)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ---- THE WHITELIST PREDICATE (inverted, sound-by-default core) -------------------------------
+// Returns true ONLY when the edit's hierarchyHash change is PROVABLY explained entirely by NET-NEW
+// leaf definitions — i.e. it is purely additive and reopens/modifies/deletes NOTHING that existed
+// in prevGS. Conditions (a)/(e-alias) of the SAFE CLASS (see the header); (b) sealed/abstract-derive
+// and (e-dangling) H3 are the caller's separate guards, and (c)/(d) are automatic for net-new
+// symbols.
+//
+//   (1) CLASS-ALIAS FINGERPRINT UNCHANGED per edited file. Class-alias static fields are DELIBERATELY
+//       excluded from retypecheckableSymbolHashes (they feed only classAliasHash/hierarchyHash), so a
+//       class-alias add / removal / silent re-point is invisible to changedNames; require
+//       classAliasHash to be unchanged to catch it (the alias half of the SAFE CLASS (e)). This also
+//       caps a parse failure (an invalid-parse FileHash carries the sentinel classAliasHash, which a
+//       valid file never has).
+//   (2) NO EXISTING CLASS REOPENED / SHADOWED. No prevGS class/module's (constant-kind) name hash
+//       may appear in the symmetric-difference `changedNames`. A net-new class's constant name is
+//       absent from prevGS's symbol table entirely; a reopen (same- or cross-file) or a shape change
+//       to an existing class C changes C's own retypecheckable entry (ClassOrModule::hash mixes in
+//       superClass, mixins, type_members, flags and owner — verified), so C's name enters
+//       changedNames; a class DELETION leaves C in prevGS while dropping its entry from the new file
+//       (also enters changedNames); and a net-new name that SHADOWS an existing class shares its
+//       last-component hash — all cap. (WithoutUniqueNameHash is name-kind-sensitive, so a changed
+//       *method* name — e.g. a common method like `value` shared with an ambient symbol — never
+//       collides with a class name; only constant/class names collide. This is why (2), not a
+//       retypecheckableSymbolHashes subset, is the right test: the per-file table aggregates by name
+//       over the ambient symbol set, so adding a net-new method whose name pre-exists elsewhere
+//       perturbs that name's aggregate — a genuine net-new leaf would fail a naive subset check.)
+//   (3) NO EXISTING EDITED-FILE CLASS HAS A USER (non-payload) ANCESTOR. Ancestor tokens to USER
+//       classes resolve to a shared stub in the per-file hashing GlobalState, so swapping one user
+//       ancestor for another (`< UserA` -> `< UserB`, or `include UserM1` -> `include UserM2`) leaves
+//       the class's own retypecheckable entry byte-identical and escapes (2) — only the synthetic
+//       `<unresolved-ancestors>` method (a name shared across ALL classes, so unattributable) moves.
+//       Such a swap is only possible for a class that ALREADY has a user ancestor, so we cap when any
+//       existing class defined in an edited file (or its singleton, for `extend`) has a non-payload
+//       superclass/mixin. (A payload-only ancestry — e.g. `< Object` + `extend T::Sig` — cannot be
+//       user-swapped: swapping in a user ancestor moves it payload->stub, which (2) catches.)
+//
+// Soundness of the resulting bound: with (1)+(2)+(3), the ONLY files whose name/resolve diagnostics
+// can change are those that directly reference a net-new name (a previously-unresolved reference that
+// now resolves, or a reference whose last-component now resolves to the net-new symbol) — every such
+// file records that name in usages.nameHashes and so is reached by the one-hop fan-out over
+// changedNames. Nothing pre-existing can reach a net-new symbol through indirection because nothing
+// existed to alias/subclass/match-on/dangle-bind it.
+bool provablySafeAdditive(const core::GlobalState &prevGS, const LSPFileUpdates &updates,
+                          const vector<core::WithoutUniqueNameHash> &changedNames,
+                          const UnorderedSet<core::FileRef> &changedFileSet) {
+    ENFORCE(updates.updatedFileRefs.size() == updates.updatedFiles.size());
+    if (updates.updatedFileRefs.empty()) {
+        // No files to inspect => cannot positively prove anything is safe.
+        return false;
+    }
+
+    // (1) class-alias fingerprint unchanged per edited file.
+    for (size_t idx = 0; idx < updates.updatedFileRefs.size(); ++idx) {
+        auto fref = updates.updatedFileRefs[idx];
+        const auto &newFile = updates.updatedFiles[idx];
+        if (!fref.exists() || newFile == nullptr) {
+            return false;
+        }
+        const auto &oldHash = fref.data(prevGS).getFileHash();
+        const auto &newHash = newFile->getFileHash();
+        if (oldHash == nullptr || newHash == nullptr) {
+            return false;
+        }
+        if (oldHash->localSymbolTableHashes.classAliasHash != newHash->localSymbolTableHashes.classAliasHash) {
+            return false;
+        }
+    }
+
+    // (2) no existing class/module reopened, deleted, or shadowed; AND (3) no existing edited-file
+    // class has a user ancestor (the local-hash-blind user-ancestor swap). Both iterate prevGS
+    // classes once.
+    const uint32_t nClasses = prevGS.classAndModulesUsed();
+    for (uint32_t i = 1; i < nClasses; ++i) {
+        auto klass = core::ClassOrModuleRef(prevGS, i);
+        // Skip `<root>`'s singleton tower: a top-level add benignly perturbs every scope in it (see
+        // isRootTowerScope). A genuine reopen/shadow/extend of a USER class always also puts a
+        // non-root-tower class in changedNames, so this exclusion hides no hazard. (Adds nested under
+        // a USER module still cap: that module's own entry moves, indistinguishable from a reopen — a
+        // sound over-cap.)
+        if (isRootTowerScope(prevGS, klass)) {
+            continue;
+        }
+        auto data = klass.data(prevGS);
+
+        // (2) reopen/delete/shadow of an existing class.
+        if (!changedNames.empty() && data->name.exists()) {
+            auto nameHash = core::WithoutUniqueNameHash(prevGS, data->name);
+            if (nameHash.isDefined() && std::binary_search(changedNames.begin(), changedNames.end(), nameHash)) {
+                return false;
+            }
+        }
+
+        // (3) existing class defined in an edited file with a user (non-payload) ancestor.
+        bool definedInEdit = false;
+        for (auto loc : data->locs()) {
+            if (loc.file().exists() && changedFileSet.contains(loc.file())) {
+                definedInEdit = true;
+                break;
+            }
+        }
+        if (definedInEdit && classHasUserAncestor(prevGS, klass)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 LSPFileUpdates::FastPathFilesToTypecheckResult
@@ -764,22 +939,41 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSetForSl
     }
     core::WithoutUniqueNameHash::sortAndDedupe(changedNames);
 
-    // ---- CAP TRIGGER (H2): sealed-subclass exhaustiveness across files ------------------------
+    // ---- THE WHITELIST GATE: cap unless PROVABLY a net-new leaf addition ----------------------
+    // This is the inversion. The default is to CAP; we return a bounded set only if the edit is
+    // positively proven to be purely additive (adds net-new symbols, reopens/modifies/deletes
+    // nothing that existed in prevGS). Any edit that fails this proof — including an unenumerated
+    // hazard shape — caps here, before the fan-out is even built. `provablySafeAdditive` covers
+    // SAFE-CLASS condition (a) [no existing class reopened/deleted/shadowed + no user-ancestor swap]
+    // and the alias half of (e) [classAliasHash stable]. The remaining guards (b) sealed/abstract-
+    // derive, (e) H3/H4, (d) H1 run below / inside the builder. See the header for the full argument.
+    if (!provablySafeAdditive(prevGS, updates, changedNames, changedFileSet)) {
+        result.exceededCap = true;
+        return result;
+    }
+
+    // ---- CAP TRIGGER (H2): sealed/abstract exhaustiveness / hierarchy across files ------------
+    // SAFE-CLASS condition (b): a net-new leaf must NOT derive from a sealed or abstract class.
+    //
     // A sealed class's exhaustiveness diagnostics depend on its COMPLETE subclass set — a non-local
-    // property. Adding/removing a subclass of a sealed class S changes the diagnostics of every file
-    // that exhaustively matches on S; such a matcher names S (never the new subclass), so the
+    // property. Adding a subclass of a sealed class S changes the diagnostics of every file that
+    // exhaustively matches on S; such a matcher names S (never the new subclass), so the
     // {name-mention ∪ ancestor-closure} fan-out reaches it ONLY IF S is itself in the fan-out. S is
     // in the fan-out iff S is defined in an edited file (then S is a fan-out root, so matchers naming
     // S are reached — and matchers naming S through an alias are caught by the alias cap H1). If S is
     // defined ENTIRELY OUTSIDE the edited files (the cross-file subclass-add hole — the newhole
-    // sealed_crossfile corpus) then S is not in the fan-out and we CAP.
+    // sealed_crossfile corpus) then S is not in the fan-out and we CAP. Abstract bases are folded in
+    // for the same reason (a net-new concrete subclass of an abstract class can shift abstract-method
+    // resolution/override checking in files that name the base, not the new subclass).
     //
-    // To change S's subclass set an edited file must name S or an alias of S; so we cap when any
-    // edited file's (old ∪ new) source-name usages mention a sealed class — or an alias of one — not
-    // itself defined in an edited file. Old usages catch subclass removal; new usages catch addition.
-    // "Defined in an edited file" is computed by loc scan, INDEPENDENTLY of the
-    // SORBET_LSP_AFFECTED_SET_NO_ANCESTOR test hook (which zeroes only the ancestor roots), so the
-    // same-file sealed cases (correctly contained via the closure) still BITE with the closure off.
+    // To make a net-new class derive from S an edited file must name S or an alias of S; so we cap
+    // when any edited file's (old ∪ new) source-name usages mention a sealed/abstract class — or an
+    // alias of one — not itself defined in an edited file. The guard is scoped to non-payload (user)
+    // bases: a user edit cannot soundly add a subclass to a payload sealed/abstract class in a way
+    // that changes another file's name/resolve diagnostics, and payload abstract modules (e.g.
+    // T::Sig) are mentioned pervasively. "Defined in an edited file" is a loc scan, INDEPENDENT of
+    // the SORBET_LSP_AFFECTED_SET_NO_ANCESTOR test hook, so the same-file cases still BITE with the
+    // closure off.
     {
         const uint32_t nClasses = prevGS.classAndModulesUsed();
         const auto aliasNamesByTargetClass = buildAliasTargetIndex(prevGS);
@@ -787,8 +981,11 @@ LSPFileUpdates::ComputeAffectedSetResult LSPFileUpdates::computeAffectedSetForSl
         for (uint32_t i = 1; i < nClasses; ++i) {
             auto klass = core::ClassOrModuleRef(prevGS, i);
             auto data = klass.data(prevGS);
-            if (!data->flags.isSealed) {
+            if (!data->flags.isSealed && !data->flags.isAbstract) {
                 continue;
+            }
+            if (classIsPayload(prevGS, klass)) {
+                continue; // user edits cannot soundly re-shape a payload sealed/abstract base.
             }
             bool definedInEdit = false;
             for (auto loc : data->locs()) {

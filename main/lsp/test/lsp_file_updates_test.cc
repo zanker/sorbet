@@ -3,6 +3,7 @@
 
 #include "absl/algorithm/container.h"
 #include "ast/ast.h"
+#include "common/sort/sort.h"
 #include "core/ErrorQueue.h"
 #include "core/FileHash.h"
 #include "core/NullFlusher.h"
@@ -472,17 +473,27 @@ TEST_CASE("MergeOlderPreemptionExpected") {
     CHECK_EQ(7, newUpdates.preemptionsExpected);
 }
 
-// ---- Phase 2 (dossier 01, §6/§8): computeAffectedSet — PROVABLY-COMPLETE-OR-CAP ---------------
+// ---- computeAffectedSet — WHITELIST / sound-by-default (dossier 01, §6/§8) --------------------
 //
-// The redesign's contract: for a definition-changing edit, computeAffectedSet returns EITHER a
-// bounded set (exceededCap==false) provably ⊇ every file whose name/resolve diagnostics change, OR
-// exceededCap==true (caller falls back to the full slow path). Never a confident-but-incomplete
-// bounded set. The tests below assert, per edit class, that it is either CONTAINED or CAPPED — and
-// prove each cap trigger BITES (a false cap only costs speed, but a missing cap costs correctness).
+// The inverted contract: the DEFAULT is to CAP; `computeAffectedSetForSlowPath` returns a bounded
+// set (exceededCap==false) ONLY when the edit is POSITIVELY PROVEN to be a net-new leaf addition.
+// Any edit that modifies/reopens an existing definition — or any hazard the predicate cannot clear
+// — caps. Over-capping only costs speed; a false bounded set costs correctness.
+//
+// The tests split in two:
+//   Section A — the `computeAffectedSet` BUILDER: given (changedFiles, changedNames, changedSymbols)
+//     it builds {seeds ∪ ancestor closure ∪ one-hop fan-out} and applies the LOCAL caps (H1 alias,
+//     H3 dangling, H4 alias-def, oversize). These exercise reachability + the local caps; the
+//     builder is what `computeAffectedSetForSlowPath` calls AFTER the whitelist gate clears an edit.
+//   Section B — the `computeAffectedSetForSlowPath` WHITELIST decision: a net-new addition is NOT
+//     capped and its referencing files are contained; a modification/reopen/alias-repoint/sealed
+//     edit IS capped. Non-vacuity is shown both directions, and each cap trigger is proven to BITE.
 
-// SAFE CLASS: editing a class with NO alias/sealed indirection must stay BOUNDED and reach files
-// that USE its (transitive) subclasses, even though those files never name the edited class. This
-// is the ancestor/mixin back-edge that ENLARGES the safe class beyond a bare one-hop fan-out.
+// ---- Section A: the computeAffectedSet BUILDER (closure reachability + local caps) ------------
+
+// BUILDER reachability: given a class root with NO alias/sealed indirection, the builder reaches
+// files that USE its (transitive) subclasses, even though those files never name the root. This is
+// the ancestor/mixin back-edge the builder contributes on top of a bare one-hop fan-out.
 TEST_CASE("ComputeAffectedSetSafeAncestorClosureNotCapped") {
     auto h = buildHierarchy();
     auto opts = makeAffOpts(); // cap = 2 * 100 -> no size cap here
@@ -668,20 +679,21 @@ TEST_CASE("ComputeAffectedSetNoDanglingBinderStaysBounded") {
     CHECK_FALSE(result.exceededCap);
 }
 
-// CAP H2 excuse: editing the sealed class's OWN file (SEAL_Base is defined in the edited file) must
-// NOT cap on the sealed trigger — SEAL_Base is then a fan-out root, so the matcher that names it is
-// reached. This is why the same-file sealed edit (and enum-value-add) stays in the safe class.
-TEST_CASE("ComputeAffectedSetForSlowPathSealedSameFileNotCapped") {
+// WHITELIST predicate (3): editing a file that DEFINES existing classes with a USER hierarchy caps.
+// seal_base.rb defines SEAL_A/SEAL_B, which `include SEAL_Base` (a user module) — a user ancestor
+// whose swap would be invisible to the per-file hash (both stub in the hashing GlobalState), so we
+// cannot prove the edit is a pure net-new addition and CAP. (Under the old blacklist this stayed
+// bounded via the closure; the inversion refuses any edit that reopens a user hierarchy.)
+TEST_CASE("ComputeAffectedSetForSlowPathEditingUserHierarchyFileCaps") {
     auto h = buildHierarchy();
     auto opts = makeAffOpts();
     auto config = makeAffConfig(opts);
 
-    // Edit seal_base.rb itself (still mentions SEAL_Base — its own definition).
+    // Edit seal_base.rb itself (defines SEAL_A/SEAL_B which include the user module SEAL_Base).
     auto updates = makeSlowPathEdit(h.fSealBase, "seal_base.rb", {h.hSealBase});
     auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*h.gs, *config, updates);
 
-    CHECK_FALSE(result.exceededCap);               // SEAL_Base defined-in-edit -> not sealed-capped
-    CHECK(contains(result.files, h.fSealMatcher)); // the matcher naming SEAL_Base is reached
+    CHECK(result.exceededCap); // existing classes with a user ancestor in the edited file -> cap
 }
 
 // CAP H4 (class-alias re-point — the alias-DEFINITION side, the four surviving cap holes): editing a
@@ -734,6 +746,181 @@ TEST_CASE("ComputeAffectedSetForSlowPathClassAliasDefinedInEditCaps") {
     auto updates = makeSlowPathEdit(h.fAlias, "alias.rb", {h.hA});
     auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*h.gs, *config, updates);
     CHECK(result.exceededCap); // <-- alias-definition-in-edit -> full-slow-path fallback
+}
+
+// ---- Section B: the computeAffectedSetForSlowPath WHITELIST decision --------------------------
+//
+// These exercise the inversion directly: they set OLD retypecheckableSymbolHashes on the edited
+// file in prevGS and NEW ones on the update, so `provablySafeAdditive` runs for real (the Section A
+// / makeSlowPathEdit fixtures leave those empty). The whitelist returns bounded ONLY for a proven
+// net-new leaf addition.
+
+namespace {
+// A minimal resolved GS for the whitelist tests:
+//   class WL_Filler   (wl_def.rb)         -- an EXISTING class; wl_def.rb is the file we "edit"
+//   class WL_Other    (wl_other.rb)       -- an EXISTING class in a DIFFERENT (un-edited) file
+//   wl_ref_new.rb     usages {WL_NetNew}  -- references a constant with NO class in prevGS (net-new)
+//   wl_ref_filler.rb  usages {WL_Filler}  -- references the existing class
+// WL_NetNew is a NAME that exists in the table but has no class symbol, i.e. the target of a
+// currently-unresolved reference that a net-new class definition would satisfy.
+struct WhitelistGs {
+    unique_ptr<core::GlobalState> gs;
+    core::FileRef fDef, fRefNew, fRefFiller, fOther;
+    core::ClassOrModuleRef Filler, Other;
+    core::WithoutUniqueNameHash hFiller, hOther, hNetNew;
+};
+
+WhitelistGs buildWhitelistGs() {
+    WhitelistGs w;
+    auto errorQueue = make_shared<core::ErrorQueue>(*affLogger, *affLogger, make_shared<core::NullFlusher>());
+    w.gs = make_unique<core::GlobalState>(errorQueue);
+    unique_ptr<const OwnedKeyValueStore> kvstore;
+    options::Options opts;
+    payload::createInitialGlobalState(*w.gs, opts, kvstore);
+    auto &gs = *w.gs;
+
+    core::UnfreezeFileTable fileTable(gs);
+    core::UnfreezeNameTable nameTable(gs);
+    core::UnfreezeSymbolTable symbolTable(gs);
+
+    w.fDef = gs.enterFile(make_shared<core::File>("wl_def.rb", "", core::File::Type::Normal));
+    w.fRefNew = gs.enterFile(make_shared<core::File>("wl_ref_new.rb", "", core::File::Type::Normal));
+    w.fRefFiller = gs.enterFile(make_shared<core::File>("wl_ref_filler.rb", "", core::File::Type::Normal));
+    w.fOther = gs.enterFile(make_shared<core::File>("wl_other.rb", "", core::File::Type::Normal));
+
+    auto nFiller = gs.enterNameConstant("WL_Filler");
+    auto nOther = gs.enterNameConstant("WL_Other");
+    auto nNetNew = gs.enterNameConstant("WL_NetNew"); // name exists; no class -> a net-new target
+    w.Filler = gs.enterClassSymbol(core::Loc(w.fDef, 0, 0), core::Symbols::root(), nFiller);
+    w.Other = gs.enterClassSymbol(core::Loc(w.fOther, 0, 0), core::Symbols::root(), nOther);
+    w.Filler.data(gs)->setSuperClass(core::Symbols::Object());
+    w.Other.data(gs)->setSuperClass(core::Symbols::Object());
+
+    w.hFiller = core::WithoutUniqueNameHash(gs, nFiller);
+    w.hOther = core::WithoutUniqueNameHash(gs, nOther);
+    w.hNetNew = core::WithoutUniqueNameHash(gs, nNetNew);
+
+    auto setHash = [&](core::FileRef fref, vector<core::SymbolHash> retypecheckable,
+                       vector<core::WithoutUniqueNameHash> usages) {
+        fast_sort(retypecheckable);
+        core::WithoutUniqueNameHash::sortAndDedupe(usages);
+        auto hash = make_unique<core::FileHash>();
+        hash->localSymbolTableHashes.hierarchyHash = 100 + fref.id(); // stable, non-sentinel
+        hash->localSymbolTableHashes.retypecheckableSymbolHashes = move(retypecheckable);
+        hash->usages.nameHashes = move(usages);
+        fref.data(gs).setFileHash(move(hash));
+    };
+    // wl_def.rb defines WL_Filler; the ref files carry only their usages.
+    setHash(w.fDef, {core::SymbolHash(w.hFiller, 111)}, {w.hFiller});
+    setHash(w.fRefNew, {}, {w.hNetNew});
+    setHash(w.fRefFiller, {}, {w.hFiller});
+    setHash(w.fOther, {core::SymbolHash(w.hOther, 222)}, {w.hOther});
+    return w;
+}
+
+// Build an edit of `fref` whose NEW FileHash carries the given retypecheckableSymbolHashes/usages.
+// `classAliasHash` defaults to 0 to MATCH the buildWhitelistGs old hashes (unchanged); pass a
+// different value to model a class-alias re-point (invisible to retypecheckableSymbolHashes).
+LSPFileUpdates makeWhitelistEdit(core::FileRef fref, string path, vector<core::SymbolHash> newRetypecheckable,
+                                 vector<core::WithoutUniqueNameHash> newUsages, uint32_t classAliasHash = 0) {
+    LSPFileUpdates updates;
+    updates.hasNewFiles = false;
+    auto file = make_shared<core::File>(move(path), "", core::File::Type::Normal);
+    fast_sort(newRetypecheckable);
+    core::WithoutUniqueNameHash::sortAndDedupe(newUsages);
+    auto hash = make_unique<core::FileHash>();
+    hash->localSymbolTableHashes.hierarchyHash = nextHash++; // definition-changing edit
+    hash->localSymbolTableHashes.classAliasHash = classAliasHash;
+    hash->localSymbolTableHashes.retypecheckableSymbolHashes = move(newRetypecheckable);
+    hash->usages.nameHashes = move(newUsages);
+    file->setFileHash(move(hash));
+    updates.updatedFileRefs.push_back(fref);
+    updates.updatedFiles.push_back(move(file));
+    return updates;
+}
+} // namespace
+
+// WHITELIST (the win): appending a NET-NEW leaf class in an existing file — Filler unchanged, a new
+// class added — must NOT cap, and must CONTAIN the file that references the net-new class directly
+// (its previously-unresolved reference now resolves). This is the canonical safe_canonical/append_leaf
+// shape; if this caps, the whitelist is vacuous and the payoff is dead.
+TEST_CASE("ComputeAffectedSetForSlowPathNetNewAdditionNotCapped") {
+    auto w = buildWhitelistGs();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    // new retypecheckable = old {Filler:111} + net-new {NetNew:333}; the Filler pair is byte-identical.
+    auto updates =
+        makeWhitelistEdit(w.fDef, "wl_def.rb", {core::SymbolHash(w.hFiller, 111), core::SymbolHash(w.hNetNew, 333)},
+                          {w.hFiller, w.hNetNew});
+    auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*w.gs, *config, updates);
+
+    CHECK_FALSE(result.exceededCap);          // <-- net-new leaf addition stays BOUNDED (the win)
+    CHECK(contains(result.files, w.fDef));    // the edited file
+    CHECK(contains(result.files, w.fRefNew)); // references WL_NetNew directly -> reached via fan-out
+}
+
+// WHITELIST bites (modification): editing wl_def.rb to CHANGE the existing WL_Filler (its shape hash
+// 111 -> 999) drops the old {Filler:111} pair, so old ⊄ new -> the purely-additive proof fails ->
+// CAP. A modification of an existing definition is exactly what the inversion refuses to bound.
+TEST_CASE("ComputeAffectedSetForSlowPathModifyExistingClassCaps") {
+    auto w = buildWhitelistGs();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    auto updates = makeWhitelistEdit(w.fDef, "wl_def.rb", {core::SymbolHash(w.hFiller, 999)}, {w.hFiller});
+    auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*w.gs, *config, updates);
+    CHECK(result.exceededCap); // modifying an existing class -> full-slow-path fallback
+}
+
+// WHITELIST bites (cross-file reopen), and the net-new check is LOAD-BEARING: the edit keeps Filler
+// unchanged (so the subset check PASSES) but also reopens the existing WL_Other (defined in an
+// un-edited file). WL_Other's name enters changedNames and matches an existing prevGS class, so the
+// net-new check (2) caps — the case the subset check alone would miss.
+TEST_CASE("ComputeAffectedSetForSlowPathCrossFileReopenCaps") {
+    auto w = buildWhitelistGs();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    auto updates =
+        makeWhitelistEdit(w.fDef, "wl_def.rb", {core::SymbolHash(w.hFiller, 111), core::SymbolHash(w.hOther, 777)},
+                          {w.hFiller, w.hOther});
+    auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*w.gs, *config, updates);
+    CHECK(result.exceededCap); // touches an existing class (WL_Other) -> capped
+}
+
+// WHITELIST bites (class-alias re-point), and the classAliasHash guard is LOAD-BEARING: an
+// additive-looking edit (retypecheckable unchanged) whose classAliasHash CHANGES models a silent
+// alias re-point — class aliases are excluded from retypecheckableSymbolHashes, so the subset check
+// is blind to it. Only the classAliasHash guard caps here.
+TEST_CASE("ComputeAffectedSetForSlowPathClassAliasRepointCaps") {
+    auto w = buildWhitelistGs();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    auto updates = makeWhitelistEdit(w.fDef, "wl_def.rb", {core::SymbolHash(w.hFiller, 111)}, {w.hFiller},
+                                     /*classAliasHash=*/5);
+    auto result = LSPFileUpdates::computeAffectedSetForSlowPath(*w.gs, *config, updates);
+    CHECK(result.exceededCap); // class-alias fingerprint changed -> capped
+}
+
+// WHITELIST non-vacuity, both directions in one fixture: the SAME edited file yields a BOUNDED set
+// for a net-new addition and a CAPPED result for a modification of the existing class. Proves the
+// inversion actually discriminates (an always-cap or always-bound predicate would fail one side).
+TEST_CASE("ComputeAffectedSetForSlowPathWhitelistIsNonVacuous") {
+    auto w = buildWhitelistGs();
+    auto opts = makeAffOpts();
+    auto config = makeAffConfig(opts);
+
+    auto safe = LSPFileUpdates::computeAffectedSetForSlowPath(
+        *w.gs, *config,
+        makeWhitelistEdit(w.fDef, "wl_def.rb", {core::SymbolHash(w.hFiller, 111), core::SymbolHash(w.hNetNew, 333)},
+                          {w.hFiller, w.hNetNew}));
+    auto modify = LSPFileUpdates::computeAffectedSetForSlowPath(
+        *w.gs, *config, makeWhitelistEdit(w.fDef, "wl_def.rb", {core::SymbolHash(w.hFiller, 999)}, {w.hFiller}));
+
+    CHECK_FALSE(safe.exceededCap); // net-new addition -> bounded
+    CHECK(modify.exceededCap);     // modification of the same class -> capped
 }
 
 } // namespace sorbet::realmain::lsp::test
