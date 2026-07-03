@@ -46,22 +46,34 @@ void sendTypecheckInfo(const LSPConfiguration &config, const core::GlobalState &
 vector<ast::ParsedFile> sortParsedFiles(const core::GlobalState &gs, ErrorReporter &errorReporter,
                                         vector<ast::ParsedFile> parsedFiles) {
     // Diagnostics publish per-file as each file finishes typechecking (pipeline.cc), so the head of
-    // this order surfaces first. Files open in the editor are the only ones whose diagnostics the
-    // user can currently see, so prioritize them ahead of the existing recency (epoch) heuristic:
-    // their squiggles/clean-state refresh within milliseconds of resolve finishing instead of
-    // anywhere across the typecheck phase. Two-level key: (isOpenInEditor DESC, epoch DESC). Pure
-    // ordering -- each file is typechecked independently, so contents are unaffected.
+    // this order surfaces first. This comparator therefore controls perceived latency -- AND, when a
+    // workspace holds more than lspErrorCap outstanding errors, it controls WHICH files' errors are
+    // served: ErrorReporter fills the cap in typecheck/publish order, so once clientErrorCount hits
+    // the cap every later file publishes an empty list (clearing/withholding its errors).
+    //
+    // Recency (epoch) must stay the PRIMARY key so a more-recently-changed file never yields its cap
+    // budget to a staler one -- otherwise a slow path that breaks non-open files (e.g. a branch
+    // switch) could silently suppress their real errors behind stale open buffers. isOpenInClient is
+    // only a tie-break WITHIN an equal-epoch group, where sort order was already unstable (fast_sort)
+    // and the over-cap served set already nondeterministic (worker-completion order): among equally
+    // recent files, surface the editor-open ones -- the only diagnostics the user can currently see --
+    // first. On the common slow edit (edited file aside, the rest share one epoch) that still puts open
+    // buffers in the first worker batch after resolve, so their squiggles refresh within milliseconds.
+    // Net: diagnostics are byte-identical to a recency-only sort except within an equal-epoch straddle
+    // of the cap boundary, where the budget (already arbitrary) goes to visible files. Runs on both
+    // runSlowPath and the non-cancelable runFastPath window (which never resets clientErrorCount).
+    // Key: (epoch DESC, isOpenInClient DESC).
     fast_sort(parsedFiles, [&](const auto &lhs, const auto &rhs) -> bool {
-        const bool lhsOpen = lhs.file.data(gs).isOpenInClient();
-        const bool rhsOpen = rhs.file.data(gs).isOpenInClient();
-        if (lhsOpen != rhsOpen) {
-            return lhsOpen;
-        }
-
         auto lhsEpoch = max(errorReporter.lastDiagnosticEpochForFile(lhs.file), lhs.file.data(gs).epoch);
         auto rhsEpoch = max(errorReporter.lastDiagnosticEpochForFile(rhs.file), rhs.file.data(gs).epoch);
+        if (lhsEpoch != rhsEpoch) {
+            return lhsEpoch > rhsEpoch;
+        }
 
-        return lhsEpoch > rhsEpoch;
+        // Tie-break within equal recency only: editor-open files before the rest.
+        const bool lhsOpen = lhs.file.data(gs).isOpenInClient();
+        const bool rhsOpen = rhs.file.data(gs).isOpenInClient();
+        return lhsOpen && !rhsOpen;
     });
 
     return parsedFiles;
