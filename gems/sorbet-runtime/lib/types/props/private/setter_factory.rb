@@ -178,6 +178,7 @@ module T::Props
           klass: T.all(T::Module[T.anything], T::Props::ClassMethods),
         )
         .returns([SetterProc, ValueValidationProc, BoundSetterProc])
+        .checked(:never)
       end
       private_class_method def self.simple_non_nil_proc(prop, accessor_key, non_nil_type, klass)
         [
@@ -227,6 +228,7 @@ module T::Props
           validate: T.nilable(ValidateProc)
         )
         .returns([SetterProc, ValueValidationProc, BoundSetterProc])
+        .checked(:never)
       end
       private_class_method def self.non_nil_proc(prop, accessor_key, non_nil_type, klass, validate)
         [
@@ -291,6 +293,7 @@ module T::Props
           klass: T.all(T::Module[T.anything], T::Props::ClassMethods),
         )
         .returns([SetterProc, ValueValidationProc, BoundSetterProc])
+        .checked(:never)
       end
       private_class_method def self.simple_nilable_proc(prop, accessor_key, non_nil_type, klass)
         [
@@ -340,6 +343,7 @@ module T::Props
           validate: T.nilable(ValidateProc),
         )
         .returns([SetterProc, ValueValidationProc, BoundSetterProc])
+        .checked(:never)
       end
       private_class_method def self.nilable_proc(prop, accessor_key, non_nil_type, klass, validate)
         [
