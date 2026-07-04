@@ -1,0 +1,226 @@
+[
+  {
+    "id": "bench-serialize",
+    "kind": "benchmark",
+    "title": "New bench/serialize.rb: plain __t_props_generated_serialize on the standard 10-prop Serializable class",
+    "files": [
+      "/usr/src/sorbet/gems/sorbet-runtime/bench/serialize.rb",
+      "/usr/src/sorbet/gems/sorbet-runtime/bench/tasks.rb"
+    ],
+    "hypothesis": "No existing bench measures plain prop serialization: bench/serialize_custom_type.rb only covers T::Props::CustomType statics, and bench/deserialize.rb only covers from_hash. Yet Serializable#serialize (lib/types/props/serializable.rb:18-40 wrapping the generated method from lib/types/props/private/serializer_generator.rb:28-77) is the write-side hot path for every T::Struct/T::Props document (in-process probe at HEAD: 855ns/7 allocs mostly-nil, 1745ns/12 allocs all-set on the 10-prop Example). Any change to the serialize wrapper, SerdeTransform output, or the frozen-literal compilation currently has zero regression coverage.",
+    "change": "New file bench/serialize.rb, house style of bench/deserialize.rb (Benchmark.measure idiom) plus GC.stat allocation deltas. Module SorbetBenchmarks::Serialize with `# frozen_string_literal: true` / `# typed: true`, require 'benchmark', require_relative '../lib/sorbet-runtime'. Copy the Example class verbatim from bench/deserialize.rb:11-29 (include T::Props::Serializable; Subdoc with prop :prop, String; props prop1..prop10 with the same types/defaults) — duplicate it, do not require the existing bench file. In self.run: (1) mostly_nil = Example.from_hash({'prop3'=>0,'prop4'=>[],'prop6'=>{}}); warmup 100_000.times { mostly_nil.serialize }; result = Benchmark.measure { 1_000_000.times { mostly_nil.serialize } }; puts \"T::Props#serialize, mostly nil (μs/iter):\"; puts result. (2) all_set = Example.from_hash(<the all-props-set input hash from bench/deserialize.rb:51-62, including nested Subdoc hashes>); same warmup/measure; puts \"T::Props#serialize, all props set (μs/iter):\". (3) Deterministic allocation counts: for each instance, GC.start; GC.disable; a0 = GC.stat(:total_allocated_objects); 100_000.times { inst.serialize }; puts \"Allocations per serialize, <case>: #{(GC.stat(:total_allocated_objects) - a0) / 100_000}\"; GC.enable. Expected stable values at HEAD: 7 (mostly-nil) and 12 (all-set). Register in bench/tasks.rb: add require_relative 'serialize' and `task :serialize do SorbetBenchmarks::Serialize.run end` inside namespace :bench (leave the :all list unchanged). Lands as its own commit, no perf bar.",
+    "benchmarks": [
+      "serialize"
+    ],
+    "target_metrics": [
+      "T::Props#serialize, mostly nil (μs/iter)",
+      "T::Props#serialize, all props set (μs/iter)",
+      "Allocations per serialize (7 mostly-nil / 12 all-set at HEAD)"
+    ],
+    "expected_gain": "Coverage, not speed: pins ~0.86us/1.75us and deterministic 7/12 allocs at HEAD; min-of-5 repeatable (two independent probe runs agreed within noise).",
+    "complexity": "sonnet",
+    "risk": "Low: mirrors deserialize.rb exactly; allocation counts verified deterministic in-process.",
+    "constraint_notes": "New file + tasks.rb registration only; no existing bench file modified. Uses the same Example shape as deserialize.rb so serialize/deserialize rows are directly comparable.",
+    "triage_notes": "LANDED (see git log). Kept for reference."
+  },
+  {
+    "id": "bench-with",
+    "kind": "benchmark",
+    "title": "New bench/with.rb: copy-update via T::Struct#with, 1-field and 3-field updates",
+    "files": [
+      "/usr/src/sorbet/gems/sorbet-runtime/bench/with.rb",
+      "/usr/src/sorbet/gems/sorbet-runtime/bench/tasks.rb"
+    ],
+    "hypothesis": "with() (lib/types/props/serializable.rb:103-136) is a full serialize -> recursive_stringify_keys -> Hash#merge -> from_hash -> extra-props-diff round-trip; for a 10-prop struct changing one field that is 2.2us/18 allocs (mostly-nil instance) to 4.9us/28 allocs (all-set) at HEAD (in-process probe), i.e. 2-3x the cost of construction itself — and NO existing benchmark covers it, so the biggest per-instance-lifecycle cost center is invisible to regression testing and to the paired optimization below.",
+    "change": "New file bench/with.rb, module SorbetBenchmarks::With, using the time_block idiom copied from bench/typecheck_kwargs_splat.rb:14-32 (warmup 10_000, GC.start/GC.disable, GC.stat(:total_allocated_objects) delta, CLOCK_MONOTONIC, prints both time and 'Allocations for <name>'), with iterations_of_block: 200_000 and iterations_in_block: 1. Example class copied verbatim from bench/constructor.rb:26-41 (T::Struct with Subdoc and props 1-10). Setup: subdoc = Example::Subdoc.new(prop: '').freeze; all_set = Example.new(<the frozen all-props input from bench/constructor.rb:77-88>); mostly_nil = Example.new({prop3: 0, prop4: [], prop6: {}}). Three cases: (1) time_block(\"T::Struct#with, 1 of 10 props changed, mostly-nil instance\") { mostly_nil.with(prop1: 42) }; (2) time_block(\"T::Struct#with, 1 of 10 props changed, all-set instance\") { all_set.with(prop1: 42) }; (3) time_block(\"T::Struct#with, 3 of 10 props changed (incl. nested subdoc hash), all-set instance\") { all_set.with(prop1: 42, prop3: 7, prop8: {prop: 'x'}) } — the symbol-keyed nested subdoc hash deliberately exercises the recursive_stringify_keys deep path (serializable.rb:107-119). Register in bench/tasks.rb: require_relative 'with'; `task :with do SorbetBenchmarks::With.run end`. Lands as its own commit, no perf bar.",
+    "benchmarks": [
+      "with"
+    ],
+    "target_metrics": [
+      "T::Struct#with, 1 of 10 props changed, mostly-nil instance (ns + allocs; ~2.2us/18 at HEAD)",
+      "T::Struct#with, 1 of 10 props changed, all-set instance (ns + allocs; ~3.9-4.9us/28 at HEAD)",
+      "T::Struct#with, 3 of 10 props changed, all-set instance (ns + allocs; ~5us/32 at HEAD)"
+    ],
+    "expected_gain": "Coverage: exposes the single most expensive un-benchmarked instance-lifecycle operation; allocation counts (18/28/32) verified deterministic across two probe runs.",
+    "complexity": "sonnet",
+    "risk": "Low; timing magnitudes drifted between probe runs under concurrent load but allocations and ratios were stable — min-of-5 protocol suffices.",
+    "constraint_notes": "New file + tasks.rb registration only. Uses the same T::Struct Example as bench/constructor.rb so with() rows are comparable to construction rows.",
+    "triage_notes": "LANDED. Kept for reference."
+  },
+  {
+    "id": "props-memory-bench",
+    "kind": "benchmark",
+    "title": "New benchmark: retained heap and allocations per T::Props class definition and per Serializable subclass",
+    "files": [
+      "bench/prop_memory.rb",
+      "bench/tasks.rb"
+    ],
+    "hypothesis": "Class-definition MEMORY is a real, completely unmeasured cost: at HEAD, defining one 10-prop T::Struct (the exact shape prop_definition.rb:53-64 times) RETAINS 243.0 heap slots (~18.5KB via ObjectSpace.memsize_of_all) per class, and Class.new(parent) of a 10-prop Serializable retains 96.0 slots per subclass; per-class rules Hashes alone (13-14 entries each, decorator.rb:417-448) retain 5.4KB. Large codebases define 10k+ prop'd classes, so this is megabytes of decorator metadata, and no existing bench prints any retained or per-class allocation number for definition (prop_validation prints only a 5000-class aggregate). This bench is the measurement target for the inheritance bulk-import candidate below (which shares frozen rules hashes between parent and child) and for any future rules-representation change.",
+    "change": "Add bench/prop_memory.rb, module SorbetBenchmarks::PropMemory with self.run, matching the GC.stat idiom of prop_validation.rb/typecheck_kwargs_splat.rb. Contents: (a) a Subdoc < T::Struct with one String prop; a define_ten_prop_class helper building Class.new(T::Struct) with the byte-identical 10-prop shape used in bench/prop_definition.rb:53-64 (T.nilable(Integer); Integer default:0; Integer; T::Array[Integer] x2 (one default:[]); T::Hash[String,Integer] x2 (one default:{}); T.nilable(Subdoc); T::Array[Subdoc] default:[]; T::Hash[String,Subdoc] default:{}) followed by cls.decorator.eagerly_define_lazy_methods!; and a `parent = Class.new { include T::Props::Serializable; <same 10 props with String instead of Subdoc> }` mirroring prop_definition.rb:72-85. (b) Warmup: 100.times { define_ten_prop_class; Class.new(parent) } to warm the compiled-source module cache and type pools. (c) Allocation section: GC.disable; before = GC.stat(:total_allocated_objects); keep = Array.new(100) { define_ten_prop_class }; after = GC.stat(...); puts \"Allocations per 10-prop T::Struct definition: #{(after - before) / 100}\"; same for Array.new(100) { Class.new(parent) } printed as \"Allocations per subclass of a 10-prop Serializable: N\"; GC.enable; drop refs. (d) Retained section: keep = []; 4.times { GC.start }; live0 = GC.stat(:heap_live_slots); 200.times { keep << define_ten_prop_class }; 4.times { GC.start }; puts \"Retained heap slots per 10-prop T::Struct: #{((GC.stat(:heap_live_slots) - live0) / 200.0).round(1)}\"; then keep.clear; repeat identically for Class.new(parent) printed as \"Retained heap slots per subclass: N\". Register in bench/tasks.rb: require_relative 'prop_memory' next to prop_definition/prop_validation, and inside namespace :bench add `task :prop_memory do SorbetBenchmarks::PropMemory.run end`. Do not add to the bench:all shortlist (mirrors prop_validation, which is also not in `all`). Verified stability at HEAD in isolated probes: allocations are exactly deterministic (676/class fresh, 166/subclass) and retained slots repeat as 243.1/243.0/243.0 and 96.0/96.0/96.0 across back-to-back measurement rounds with the 4x GC.start discipline, so min-of-5 comparisons are trivially stable.",
+    "benchmarks": [
+      "prop_memory"
+    ],
+    "target_metrics": [
+      "Retained heap slots per 10-prop T::Struct",
+      "Retained heap slots per subclass",
+      "Allocations per 10-prop T::Struct definition",
+      "Allocations per subclass of a 10-prop Serializable"
+    ],
+    "expected_gain": "New coverage (no perf bar): establishes 243.0 retained slots / 676 allocs per fresh 10-prop class and 96.0 retained slots / 166 allocs per subclass as the baseline the inheritance bulk-import candidate is measured against",
+    "complexity": "sonnet",
+    "risk": "Low: additive file plus one tasks.rb hook; no existing benchmark files touched; numbers verified deterministic at HEAD",
+    "constraint_notes": "kind=benchmark rules: own commit, no perf bar, house style (GC.stat deltas like prop_validation.rb, deterministic printed counts), does not modify existing benches. Uses only GC.stat (no ObjectSpace tracing) so it is fast and stable.",
+    "triage_notes": "LANDED. Kept for reference."
+  },
+  {
+    "id": "opt-initializer-inline-nil-simple",
+    "kind": "optimization",
+    "title": "Generated initializer v2: inline nil-assign for absent nilable props and inline is_a? for Simple props, with per-prop proc fallback",
+    "files": [
+      "/usr/src/sorbet/gems/sorbet-runtime/lib/types/props/private/initializer_generator.rb",
+      "/usr/src/sorbet/gems/sorbet-runtime/lib/types/props/weak_constructor.rb",
+      "/usr/src/sorbet/gems/sorbet-runtime/lib/types/props/private/setter_factory.rb"
+    ],
+    "hypothesis": "Attribution of the 0.97us-vs-0.30us construction residual (in-process probes at HEAD): of __t_props_generated_initialize's ~890ns (mostly-nil), ~260ns is recursively_valid? on the two present container props (semantic; T::Array[Integer].recursively_valid?([]) alone is 130ns — not removable), but ~150-180ns is pure dispatch waste: the two ABSENT nilable props (prop1, prop8) each pay a 66ns bound-setter-proc call whose nil arm is exactly instance_variable_set(accessor_key, nil) with no validate (setter_factory.rb:307-309, 348-350; constructor_without_default_part at initializer_generator.rb:163-179 calls the proc even when the key is absent), and the Simple non-nil prop (prop3) pays a 71ns proc call for what an inline `val.is_a?(::Integer)` + `@prop3 = val` does in ~10ns (the ISEQ-setter precedent, setter_factory.rb:107-114).",
+    "change": "Extend InitializerGenerator (all changes gated per-prop, falling back to the current emitted shape): 1) Plumb per-prop rules into generation: WeakConstructor::DecoratorMethods#generate_initialize_source (weak_constructor.rb:54-79) additionally passes decorator.props (or a precomputed per-prop shape flag) to InitializerGenerator.generate. 2) Absent-nilable inline (CONSTRUCTOR semantics only; WEAK already skips absent props): for props-without-defaults where build_setter_proc's nilable branch applies (!T::Props::Utils.need_nil_write_check?(rules) || explicit-nil-default — exactly setter_factory.rb:37-41) AND accessor_key == \"@#{prop}\": wrap the existing begin/rescue body in `if hash.key?(:prop) <existing body verbatim> else @prop = nil end`. Byte-identical: today's absent case calls the nilable proc with nil, which assigns nil, never calls setter_validate, adds no `found`, and cannot raise. 3) Simple-type inline: for props whose setter shape is simple_non_nil (setter_validate nil, non-nil type T::Types::Simple, need_nil_write_check true) where SetterFactory.roundtripping_module_name(raw_type) resolves (hoist that private helper for gem-internal reuse, setter_factory.rb:124-132) and raw_type is not FalseClass/NilClass: emit `val = hash[:prop]; if val.is_a?(::TypeName); @prop = val; found += 1; else <existing begin/rescue data[idx] body verbatim, re-calling the proc with val> end` — the fallback re-runs the original proc so error class/message (raise_pretty_error), set-even-when-handler-does-not-raise, and Missing-required-prop ArgumentError rescue are untouched; found arithmetic matches because a passing is_a? implies a present truthy val. Apply the same is_a?-guard-with-proc-fallback inside with_default_part's key-present branch (initializer_generator.rb:112-121) for Simple defaulted props. 4) Everything else (containers using recursively_valid?, custom setter_validate, unsafe names, non-roundtripping type names, unions other than T.nilable(Simple)) keeps today's emitted code path unchanged.",
+    "benchmarks": [
+      "constructor"
+    ],
+    "target_metrics": [
+      "T::Props.new, mostly nil input (μs/iter)",
+      "T::Props.new, all props set (μs/iter) (secondary)"
+    ],
+    "expected_gain": "Probe-backed: removes 2x ~60ns (absent-nilable proc calls) + ~60ns (prop3 inline) from ~968ns => ~0.99us -> ~0.81-0.86us on 'T::Props.new, mostly nil input' (-12-16%, clears >=7%); all-set improves ~5-8% (prop1/prop2/prop3 inline) — cite mostly-nil for the bar. No allocation change (construction allocs are the instance + default containers).",
+    "complexity": "sonnet",
+    "risk": "Medium-low: every new branch has the verbatim old code as its else-arm, so behavior changes require the guard itself to be wrong; main hazards are the need_nil_write_check?/explicit-nil-default classification drifting from build_setter_proc (mitigate by extracting one shared shape-classifier used by both) and Ruby-version const-resolution for ::TypeName (reuse the proven roundtripping_module_name guard). Existing setter/constructor test coverage is dense.",
+    "constraint_notes": "Per-class code generation through the existing lazy seam — no call-site-keyed caching, no WeakRef; this is generated-shape specialization (precedent: landed ISEQ setters + generated initializer), not mere call-site inlining. Evaluated and REJECTED the real-keyword-parameters initializer: WeakConstructor#initialize(hash=EMPTY_HASH) (weak_constructor.rb:15) takes a positional Hash and all callers (including bench/constructor.rb) pass one, so a kwargs def breaks positional-hash callers on Ruby >=3 and cannot reproduce the custom `Missing required prop ... for class ...` ArgumentError vs Ruby's missing-keyword error — parity cannot hold. Private generator signature change only; decorator public API untouched.",
+    "triage_notes": "LANDED (1b07c95e8). Kept for reference."
+  },
+  {
+    "id": "setter-factory-unwrap-sigs",
+    "kind": "optimization",
+    "title": "checked(:never) on SetterFactory's four private proc-builder sigs",
+    "files": [
+      "lib/types/props/private/setter_factory.rb"
+    ],
+    "hypothesis": "The four private_class_method proc builders in setter_factory.rb -- simple_non_nil_proc (sig at :134-142), non_nil_proc (:182-190), simple_nilable_proc (:247-254), nilable_proc (:295-304) -- are the only sigs in the file WITHOUT checked(:never) (their sole caller build_setter_proc at :17-25 already has it). Each per-prop call therefore validates 4-5 args including `klass: T.all(T::Module, T::Props::ClassMethods)` (a full Intersection#valid? ancestry walk against the class under definition) and validates the RETURN as a 3-tuple FixedArray of procs. Stackprof at HEAD attributes Intersection#valid? 1.9%, FixedArray#valid? 1.5%, plus shares of each_args_value_type (7.0%) and error_message_for_obj (4.6%) to this. Isolated A/B (redefining the four builders sig-less, bodies byte-identical, stacked after the prop-unsig change): 226.7us -> 199.5us per 10-prop class (-27.2us; -10.2% of the HEAD 265.5us baseline).",
+    "change": "Append .checked(:never) to exactly those four sig blocks (setter_factory.rb:134-142, 182-190, 247-254, 295-304), with the file's standard one-line comment ('checked(:never) - called once per prop definition; caller build_setter_proc is already checked(:never)'). No body changes, no signature-shape changes. These are private_class_method with a single in-file caller whose own args were already unvalidated, so no user-reachable error path changes: the only behavior removed is arg/return validation that can never fire for in-repo callers.",
+    "benchmarks": [
+      "prop_definition",
+      "prop_validation"
+    ],
+    "target_metrics": [
+      "Subclassing T::Struct, with ten props (ms/iter)",
+      "Subclassing T::Struct, with one prop (ms/iter)",
+      "Allocations"
+    ],
+    "expected_gain": "-10.2% standalone on prop_definition ten-prop (0.257ms -> ~0.230ms); combined with the prop/const unsig candidate: 0.257ms -> ~0.199ms (-25%, measured 265.5 -> 199.5us). Small deterministic alloc reduction (-6/class).",
+    "complexity": "sonnet",
+    "risk": "Very low: private methods, single internal caller, identical happy-path code; exact repo precedent (build_setter_proc in the same file, landed InitializerGenerator WithoutRuntime.sig commit b61db4fac)",
+    "constraint_notes": "No caching, no representation change, no plugin-visible surface (methods are private_class_method). Semantics exact for all reachable inputs. Does not touch call_validation_2_7.rb.",
+    "triage_notes": "LANDED (746262c8b) but UNREVIEWED - see TODO.md item 1."
+  },
+  {
+    "id": "enqueue-symbol-generators",
+    "kind": "optimization",
+    "title": "Register lazy-method generators by method name instead of re-allocating closure Procs per prop",
+    "files": [
+      "lib/types/props/has_lazily_specialized_methods.rb",
+      "lib/types/props/serializable.rb",
+      "lib/types/props/weak_constructor.rb"
+    ],
+    "hypothesis": "Every add_prop_definition re-enqueues the same three generators with fresh block literals -- serializable.rb:233-234 (x2) and weak_constructor.rb:50 (x1) -- and enqueue_lazy_method_definition! materializes each as a Proc (has_lazily_specialized_methods.rb:165-178). Allocation trace at HEAD: 27 Procs/class at has_lazily_specialized_methods.rb:175 for a 10-prop T::Struct and 18/subclass, all but the last 3 discarded, plus maybe_specialize_from_hash allocating a fresh Method object per prop for its owner check (serializable.rb:256; 10 Methods/class and 10/subclass in the trace). The blocks are pure trampolines to fixed decorator methods (generate_serialize_source etc.), so a Symbol naming the generator carries identical information with zero allocation, and the from_hash owner check's result only changes when plugin() runs.",
+    "change": "(1) In has_lazily_specialized_methods.rb change the private enqueue APIs to take the generator as a Symbol positional arg: enqueue_lazy_method_definition!(name, :generate_serialize_source, fallback: ...) storing the Symbol in lazily_defined_methods; eval_lazily_defined_method! (:127) does source = send(generator).to_s instead of blk.call.to_s; eagerly_define_lazy_methods! (:223) maps .values.map { |g| send(g).to_s }; same for the vm variants (:196-215, :234-243, generators :generate_serialize2/:generate_deserialize2). Update the five in-repo call sites (serializable.rb:230-234, weak_constructor.rb:50). The 're-enqueue updates the entry' fast path (:168-177) becomes a pure no-op when methods[name] already equals the Symbol (skip even the Hash write). (2) In serializable.rb, memoize maybe_specialize_from_hash: set @from_hash_specialization_checked after the first owner check; plugin() (serializable.rb:250-253) resets the flag before re-calling, since decorator extension is the only event that changes method(:from_hash).owner (decorator init applies plugins before any prop exists). Both are private internal seams; grep confirms no other callers.",
+    "benchmarks": [
+      "prop_definition",
+      "prop_validation",
+      "prop_memory"
+    ],
+    "target_metrics": [
+      "Allocations",
+      "Subclassing T::Struct, with ten props (ms/iter)",
+      "Subclassing a 10-prop T::Props::Serializable class (ms/iter)",
+      "Allocations per 10-prop T::Struct definition"
+    ],
+    "expected_gain": "Deterministic allocation reduction: ~40 fewer allocs per 10-prop class (676 -> ~636; prop_validation Allocations 3,600,621 -> ~3,400,000, -5.5%) and ~28 fewer per subclass (166 -> ~138); time ~-2-4% on the ten-prop row (enqueue was 5.7% inflated share, maybe_specialize 1.1%)",
+    "complexity": "sonnet",
+    "risk": "Low-medium: lazily_defined_methods' value type changes Proc->Symbol, but the hash is private with all readers updated in the same commit; the fallback kwarg and disable_lazy_evaluation! path (:104-118) are untouched; concurrent first-call semantics identical (entry deletion still records placeholder state)",
+    "constraint_notes": "Clears the bar via deterministic allocation reduction on prop_validation's printed Allocations metric (and the new prop_memory counts). No caching keyed on call-site inputs (the Symbol is a static registration); no public API change -- enqueue_* are private and lazily_defined_methods is private; plugin()-time re-specialization behavior preserved exactly. Builds on landed commits 9ae744a20/c4a12f2e9 without re-treading them.",
+    "triage_notes": "REMAINING. Was mid-implementation when the session was parked; tree reverted, start fresh. Deterministic allocation targets; guard prop_definition/prop_validation time rows within noise."
+  },
+  {
+    "id": "prop-dsl-unwrap-sig",
+    "kind": "optimization",
+    "title": "checked(:never) on the prop/const DSL entry points, with a byte-identical hand-rolled name guard",
+    "files": [
+      "lib/types/props/_props.rb"
+    ],
+    "hypothesis": "T::Props::ClassMethods#prop (_props.rb:112-116) and #const (_props.rb:135-144) are the only sig-wrapped methods left on the per-prop definition path without checked(:never); because of `**rules` they route through CallValidation's slow kwargs validator (create_validator_slow_skip_block_type) on EVERY prop definition. Stackprof at HEAD shows 74% of definition wall time flowing under that wrapper frame, and an isolated A/B (redefining prop sig-less in-process) measured the wrapper's own cost: 265.5us -> 226.7us per 10-prop class (-14.6%) and -42 allocations/class (676 -> 634; ~4.2 allocs per prop call from the args array/kwargs re-splat/validator machinery). The wrapper's only substantive check is `name: Symbol` (cls and rules are T.untyped), and the wrapped body's only observable extras are the Symbol TypeError and the Void return sentinel -- both cheaply reproducible by hand.",
+    "change": "In lib/types/props/_props.rb append .checked(:never) to the sigs at lines 112 and 135. To keep EXACT semantics: (1) at the top of BOTH #prop and #const (const first, because today const's wrapper raises the name TypeError before const's own immutable ArgumentError -- the guard must preserve that ordering), add `unless name.is_a?(Symbol)` that reproduces the wrapper's exact error: message = T::Utils.coerce(Symbol).error_message_for_obj(name); T::Private::Methods::CallValidation.report_error(T::Private::Methods.signature_for_method(<this instance method via method(__method__)>), message, 'Parameter', :name, T::Utils.coerce(Symbol), name) -- signature_for_method still resolves the declared (unchecked) sig, and report_error routes through T::Configuration.call_validation_error_handler exactly as the wrapper does, producing the identical TypeError message, kind, name, and handler hooks. Hoist the coerced Symbol type into a private constant to keep the guard allocation-free on the happy path. (2) End both methods by returning T::Private::Types::Void::VOID so the return value matches the .void wrapper's sentinel byte-for-byte (callers who capture `prop(...)`'s result see no change). No other body changes.",
+    "benchmarks": [
+      "prop_definition",
+      "prop_validation"
+    ],
+    "target_metrics": [
+      "Subclassing T::Struct, with ten props (ms/iter)",
+      "Subclassing T::Struct, with one prop (ms/iter)",
+      "Allocations"
+    ],
+    "expected_gain": "prop_definition ten-prop row 0.257ms -> ~0.220ms (-14.6%, measured 265.5->226.7us isolated A/B); one-prop row proportionally (~-6us of 63us); prop_validation Allocations 3,600,621 -> ~3,390,000 (-42/class, deterministic) plus similar % time win",
+    "complexity": "opus",
+    "risk": "Medium: the error-path reproduction must match the wrapper (message text, handler routing, const-vs-prop check ordering, Void return); mitigate by asserting message equality in tests against a sig-wrapped control method. Happy path is strictly less code than the wrapper.",
+    "constraint_notes": "No caching of any kind; not call-site inlining (removes an interception layer at the definition seam, precedent: landed checked(:never) on enqueue_lazy_method_definition! 9ae744a20 and WithoutRuntime.sig on generators b61db4fac). Facade: rules hashes untouched; decorator.props/prop_rules unchanged. T::Configuration.call_validation_error_handler still fires identically on bad name via report_error. Does not touch call_validation_2_7.rb.",
+    "triage_notes": "REMAINING. The error-path reproduction is the whole risk: assert byte-equality of the TypeError message/kind/handler routing against a sig-wrapped control method, in BOTH raising and non-raising handler modes, and preserve const-before-immutable-ArgumentError ordering. VOID return parity required."
+  },
+  {
+    "id": "inheritance-bulk-import",
+    "kind": "optimization",
+    "title": "Bulk copy-on-write inheritance import: share parent's frozen rules Hashes and side tables in model_inherited",
+    "files": [
+      "lib/types/props/decorator.rb",
+      "lib/types/props/serializable.rb",
+      "lib/types/props/optional.rb",
+      "lib/types/props/weak_constructor.rb"
+    ],
+    "hypothesis": "model_inherited (decorator.rb:698-752) re-runs the full per-prop add_prop_definition chain for every inherited prop: rules.dup (:727), Serializable#add_prop_definition re-allocating prop.to_s for serialized_form (serializable.rb:225) and re-enqueueing 2 lazy serde placeholders per prop (:230-235), Optional#add_prop_definition re-deriving fully_optional/need_nil_read_check and re-building ApplyDefault objects (optional.rb:48-70), maybe_specialize_from_hash allocating a fresh Method per prop (serializable.rb:256), and the O(n^2) @props dup-store-freeze per add (decorator.rb:77-79). At HEAD a Class.new(parent) of a 10-prop Serializable costs ~50us / 166 allocs / 96 retained slots, and inflated-timer probes attribute ~44% to enqueue(17%)+ApplyDefault.for(14%)+add_prop_definition(8%)+maybe_specialize(5%) alone. Every re-derived rules entry is value-identical to the parent's EXCEPT factory props (ApplyDefaultFactory#default class_execs against the captured class, apply_default.rb:149-167, so it must be rebuilt against the child); setter/validate procs are ALREADY shared by reference today (rules.dup is shallow), so sharing the frozen rules Hash itself is behaviorally identical for non-factory props.",
+    "change": "Add a gated bulk-import path at the top of the parent_props loop in model_inherited (decorator.rb:726). Gate: child_decorator.class.equal?(self.class) AND child_decorator.method(:add_prop_definition).owner.equal?(method(:add_prop_definition).owner) AND that owner is in a frozen identity Set of the stock modules {T::Props::Decorator, T::Props::Optional::DecoratorMethods, T::Props::WeakConstructor::DecoratorMethods, T::Props::Constructor::DecoratorMethods, T::Props::Serializable::DecoratorMethods} (plus same owner check for prop_validate_definition!); any plugin/decorator_class override falls through to today's per-prop loop unchanged. Bulk path, replicating exactly the side effects the stock chain would produce: (1) build child @props: if no prop has :factory, assign the parent's already-frozen @props Hash directly (copy-on-write -- parent adds later replace parent's @props wholesale at decorator.rb:77-79 and never mutate rules, so the child snapshot stays independent, same as today); for factory props only, dup that prop's rules, install a fresh ApplyDefault.for(child, rules) under Optional::DecoratorMethods::DEFAULT_SETTER_RULE_KEY, freeze, and build a new frozen top Hash. (2) Copy side tables wholesale: child prop_by_serialized_forms = parent's dup (serializable.rb:423-424); child decorator @props_with_defaults/@props_without_defaults = parent decorator's dups (factory entries replaced per (1)). (3) Enqueue each lazy method ONCE (serialize+deserialize via serializable's generators, initialize with the INTERPRETED_INITIALIZE_FALLBACK kwarg per weak_constructor.rb:50, vm variants when T::Configuration.use_vm_prop_serde?) instead of 2-3 times per prop, and call maybe_specialize_from_hash once. (4) Skip the getter/setter clobber loop entirely (the stock gate implies clobber_getters/clobber_setters at decorator.rb:723-724 are false). Expose the import via one new method on the stock decorator (not a public API) so Serializable/Optional keep owning their own table copies -- e.g. each stock DecoratorMethods module gets an import_inherited_props hook super-chained like add_prop_definition, preserving the existing extension seam.",
+    "benchmarks": [
+      "prop_definition",
+      "prop_memory"
+    ],
+    "target_metrics": [
+      "Subclassing a 10-prop T::Props::Serializable class (ms/iter)",
+      "Retained heap slots per subclass",
+      "Allocations per subclass of a 10-prop Serializable"
+    ],
+    "expected_gain": "Subclass row 0.041ms -> ~0.026-0.032ms (-25-40%: removes the ~44%-attributed per-prop chain plus 10 rules dups + 10 to_s + O(n^2) @props rebuilds); allocations per subclass 166 -> ~60-80 (deterministic; kills 10 rules Hashes, 10 serialized_form Strings, ~18 enqueue Procs, 10 Methods, 5 ApplyDefaults); retained slots per subclass 96.0 -> ~60-65 on the new prop_memory bench (rules hashes ~5.4KB/class no longer duplicated)",
+    "complexity": "opus",
+    "risk": "Highest of this set: inheritance corners (include/extend/prepend all route through model_inherited; extend hits singleton_class), factory-prop rebuild must be exact, and one observable identity change: child.decorator.props[:x].equal?(parent.decorator.props[:x]) becomes true for non-factory props (values were always shared; the Hash object now is too). Test suite must be audited for identity assertions; per-prop fallback keeps every plugin scenario byte-identical.",
+    "constraint_notes": "Facade compatibility is the crux and is preserved: decorator.props still returns a frozen Hash[Symbol, frozen Rules-Hash] with identical keys/values; prop_rules unchanged; plugins with DecoratorMethods overriding add_prop_definition (the props_added-style seam) are excluded by the owner gate and get today's per-prop calls; subclass adding props still cannot affect the parent (add_prop_definition dups before store). No unbounded caching (sharing is strictly parent->child at inherit time); no WeakRef/ObjectSpace. Parent-later-adds-prop independence proven by decorator.rb:77-79 replace-not-mutate.",
+    "triage_notes": "REMAINING. Highest blast radius. Binding conditions: (1) stock-owner identity gate must cover every decorator method the bulk path bypasses (add_prop_definition AND prop_validate_definition! AND any props_added-style hook - grep first); any mismatch falls to the per-prop loop; (2) the conscious observable change (child rules-Hash identity shared with parent for non-factory props) must be stated in the commit body and the test suite audited for identity assertions; (3) explicit test matrix: include/extend/prepend routes, factory props, subclass-adds-prop independence, plugin on parent, plugin on child, Serializable+Constructor+WeakConstructor variants; (4) measure prop_memory too."
+  },
+  {
+    "id": "opt-with-generated-copy",
+    "kind": "optimization",
+    "title": "Generated per-class copy path for with(): allocate + fused serde copy + changed-prop apply, replacing the serialize/merge/from_hash round-trip",
+    "files": [
+      "/usr/src/sorbet/gems/sorbet-runtime/lib/types/props/serializable.rb",
+      "/usr/src/sorbet/gems/sorbet-runtime/lib/types/props/private/with_generator.rb"
+    ],
+    "hypothesis": "with_existing_hash (serializable.rb:121-136) pays, for a 1-field update on the 10-prop struct: full strict serialize (1.55us, 12 allocs), recursive_stringify_keys (0.37us), Hash#merge (0.13us), from_hash (1.56us, 12 allocs), plus the extra-props diff — i.e. every unchanged prop is serde-transformed TWICE (SERIALIZE then DESERIALIZE) through two intermediate hashes. A hand-written faithful copy (probe, back-to-back in-process at HEAD) runs 4931->2782ns (-44%) all-set and 2253->1366ns (-39%) mostly-nil with 28->20 / 18->10 allocs, while still over-paying via instance_variable_set and send; a generated direct-@ivar form does better. Crucially, deserialize does NOT type-check (deserializer_generator.rb:50-74 applies serde transforms only, rescuing NoMethodError into raise_deserialization_error), so a faithful fast path applies DESERIALIZE transforms to changed values — no setter validation — matching today exactly.",
+    "change": "1) serializable.rb: `def with(changed_props); __t_props_generated_with(changed_props); end` with a default private `__t_props_generated_with` that does exactly `with_existing_hash(changed_props, existing_hash: self.serialize)`; keep with_existing_hash and recursive_stringify_keys untouched. In DecoratorMethods#add_prop_definition (serializable.rb:224-238), enqueue_lazy_method_definition!(:__t_props_generated_with) { generate_with_source } alongside the existing serde enqueues (same per-class lazy machinery, so subclasses regenerate and thread-safety/compilation reuse the HasLazilySpecializedMethods module cache). 2) New private module T::Props::Private::WithGenerator: emits the DELEGATING body (byte-identical round-trip) unless ALL generation-time eligibility checks pass: instance_method owners of :serialize/:deserialize/:with_existing_hash/:recursive_stringify_keys == T::Props::Serializable; class from_hash owner == T::Props::Serializable::ClassMethods (i.e. DecoratorFromHash was never extended and no user self.from_hash — reuse the maybe_specialize_from_hash owner-check seam, serializable.rb:255-259); decorator from_hash owner == DecoratorMethods; !T::Configuration.use_vm_prop_serde?; every prop passes the SAFE_NAME/SAFE_ACCESSOR_KEY_NAME checks of serializer_generator.rb:36-43 and has a fusable transform pair. 3) Fast source shape: stringify changed_props via recursive_stringify_keys (preserving String/Symbol key and nested-hash semantics exactly); allocate; run a second generated method ON the new instance (so @ivar writes are direct) that receives (old, changed). Per prop with serialized form S: if changed.key?(S) -> assign DESERIALIZE-transformed changed[S] with the verbatim NoMethodError-rescue wrapper (deserializer_generator.rb:60-71) and, when nil, the verbatim DeserializerGenerator.generate_nil_handler output (this reproduces default-resurrection, raise_nil_deserialize_error, and required_prop_missing_from_deserialize marking on the new instance); else read old's value (old.instance_variable_get, or the stock getter when generation proves it unoverridden) and: when nil, first emit the strict-serialize check `required_prop_missing_from_serialize(:prop)` unless fully_optional (serializer_generator.rb:51-56; with() always serializes strict=true) then the same nil_handler; when non-nil, emit the FUSED SERIALIZE-then-DESERIALIZE transform: identity∘identity -> `v`; `.dup`∘`.dup` (TypedArray/TypedHash of serializable-primitives, serde_transform.rb:38-62) -> single `v.dup` (observably identical: fresh unfrozen container, same element refs, intermediate discarded today); everything else -> literal two-step composition (e.g. substruct: `Sub.from_hash(v.serialize(true))`), or bail to the delegating source for the class if composition can't be emitted verbatim. dont_store props: never read changed for assignment; assign the missing-key nil_handler result; a changed key matching a dont_store serialized form is counted as matched-but-ignored (today's 'historically, we just ignore those', serializable.rb:83-84). 4) Extra props: replicate with_existing_hash verbatim — old_extra = old @_extra_props; unknown changed keys (matching no serialized form) become candidate new-extra entries; new @_extra_props := old_extra ? fresh dup with shared values : nil, plus unknown entries; compute difference and raise ArgumentError.new(\"Unexpected arguments: input(#{changed_props}), unexpected(#{difference})\") exactly as serializable.rb:126-133 (message interpolates the ORIGINAL changed_props). 5) Full test/types/props suite must pass, including with/extra-props/dont_store/name:-serialized-form/raise_on_nil_write/subdoc and custom-override tests (which must all hit the delegating source).",
+    "benchmarks": [
+      "with"
+    ],
+    "target_metrics": [
+      "T::Struct#with, 1 of 10 props changed, all-set instance (time + allocs)",
+      "T::Struct#with, 1 of 10 props changed, mostly-nil instance (time + allocs)",
+      "T::Struct#with, 3 of 10 props changed, all-set instance"
+    ],
+    "expected_gain": "Probe-backed floor: -39% to -44% time and -8 to -10 allocs/call already achieved by a slower-than-generated hand copy; expect -45-60% time (e.g. all-set 1-field ~4.9us -> ~2.2-2.7us) and deterministic alloc drops (28->~18-20, 18->~10) on the new bench:with rows. Far clears the >=7% bar.",
+    "complexity": "opus",
+    "risk": "High-subtlety parity: default resurrection for nil-valued defaulted props, strict-serialize raising order, extra-props diff message text, dont_store, name: serialized forms, raise_on_nil_write bookkeeping, custom serialize/deserialize/from_hash overrides. Mitigated by (a) reusing SerializerGenerator/DeserializerGenerator fragments verbatim rather than re-deriving semantics, (b) delegating-source fallback for ANY unproven shape, (c) lazy generation at first with() call so all class-body overrides are visible; runtime define_method of serialize AFTER a class's first with() call is the same finite-check-time exposure already accepted for maybe_specialize_from_hash.",
+    "constraint_notes": "Per-class generation via the existing lazy seam (no unbounded call-site caching); no WeakRef/ObjectSpace; not call-site inlining (per-class specialization, precedent = generated initializer + maybe_specialize_from_hash); decorator.props / prop_rules / DecoratorMethods representations untouched so external plugins keep working; public with()/with_existing_hash signatures unchanged; VM-serde mode (use_vm_prop_serde?) always takes the delegating source. Depends on candidate bench-with landing first for the perf bar citation.",
+    "triage_notes": "REMAINING. bench:with landed - baseline in its commit body plus your own fresh capture. Binding semantics: with() today applies DESERIALIZE transforms to changed values (NO setter validation) - preserve exactly; extra-props ArgumentError message byte-identical; changed_props with String AND Symbol keys; nested hash values; owner-check fallback to the round-trip when the class or decorator overrides serialize/deserialize/from_hash/with_existing_hash (grep maybe_specialize_from_hash for the seam); subclass inheritance re-enqueue. If parity cannot be proven on any point, ESCALATE with notes."
+  }
+]

@@ -1,0 +1,13 @@
+Baseline pre-existing test failures on clean checkout (Ruby 4.0 Hash#inspect
+format changes, all cosmetic). `bundle exec rake test` baseline summary line:
+  995 runs, 2987 assertions, 8 failures, 0 errors, 9 skips
+
+The 8 known failures (any OTHER failure, or any error, means the change broke something):
+1. Opus::Types::Test::Props::SerializableTest::shapes#test_0001_typechecks
+2. Opus::Types::Test::StructValidationTest::inspection#test_0001_inspects in a single line
+3. Opus::Types::Test::StructValidationTest::inspection#test_0002_pretty inspects
+4. Opus::Types::Test::Props::SerializableTest::with function#test_0002_with invalid fields
+5. Opus::Types::Test::Props::SerializableTest::.inspect#test_0004_inspects frozen structs
+6. Opus::Types::Test::Props::SerializableTest::.inspect#test_0001_inspects
+7. Opus::Types::Test::Props::SerializableTest::.inspect#test_0002_inspects with extra props
+8. Opus::Types::Test::Props::SerializableTest::.pretty_inspect#test_0001_excludes extra props
