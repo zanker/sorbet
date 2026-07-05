@@ -60,6 +60,212 @@ void maybeDumpAffectedSet(const core::GlobalState &gs, uint32_t epoch,
     }
 }
 
+// ===== Option B (dossier 01 §"Option B spike"): sound edit-time typecheck-skip ==================
+//
+// On a cancelable slow path whose affected set A is a PROVABLY-SAFE net-new-leaf addition
+// (computeAffectedSetForSlowPath -> capped==false), the whole-workspace index+name+resolve still runs
+// (so the resolved table is byte-identical to the honest full slow path), but ONLY A + its fan-out is
+// typechecked. The complement is left un-typechecked AND un-re-published, so its prior client
+// diagnostics persist unchanged -- which is sound iff no pre-existing symbol that a complement file
+// infers through changed its resolved type. Gate (b) establishes exactly that.
+//
+// This is a REAL code path chosen in runSlowPath from the edit's shape; the default (no env) is Gate
+// (b). SORBET_OPTB is a TEST-ONLY override (like SORBET_LSP_AFFECTED_SET_OUT) used by the audit
+// harness to produce the honest oracle (off) and to prove the gate is load-bearing (force/gate); it
+// never gates the shipped behavior.
+enum class OptbMode {
+    GateB, // default (env unset): the shipped real code path -- Gate (b)
+    Off,   // test-only: force the honest full slow path (oracle baseline)
+    GateA, // test-only: Gate (a) only -- ANY flip is ineligible (over-caps)
+    Force, // test-only: apply on every capped==false edit with NO flip gate (BITE proof)
+};
+
+OptbMode readOptbMode() {
+    const char *m = std::getenv("SORBET_OPTB");
+    if (m == nullptr || m[0] == '\0') {
+        return OptbMode::GateB;
+    }
+    std::string_view s(m);
+    if (s == "off") {
+        return OptbMode::Off;
+    }
+    if (s == "gate") {
+        return OptbMode::GateA;
+    }
+    if (s == "force") {
+        return OptbMode::Force;
+    }
+    // "gateb" or anything else -> the shipped default.
+    return OptbMode::GateB;
+}
+
+// True iff any of `locs` lives in an affected (A) file.
+bool anyLocInAffected(absl::Span<const core::Loc> locs, const UnorderedSet<core::FileRef> &affected) {
+    for (auto loc : locs) {
+        if (loc.file().exists() && affected.contains(loc.file())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The show-string of a symbol's resolved type(s) -- the thing that can flip stub->concrete when a
+// net-new name becomes resolvable. For a method it is the result type joined with every parameter
+// type; for a field / type-member it is the result type. A null resolved type (e.g. an as-yet
+// unresolved value static field `Y = Thing.new`) shows as "", which itself flips to a concrete show
+// after the edit -- so this captures the blank-resultType case the prevGS-only scan misses.
+std::string methodTypeShow(const core::GlobalState &gs, core::MethodRef ref) {
+    auto data = ref.data(gs);
+    std::string show = data->resultType != nullptr ? data->resultType.show(gs) : "";
+    for (const auto &param : data->parameters) {
+        show += '|';
+        show += param.type != nullptr ? param.type.show(gs) : "";
+    }
+    return show;
+}
+
+// Visit every method / field / type-member whose definition is in an affected (A) file, calling
+// `cb(kind, fullName, typeShow, name)`. `kind` disambiguates the three symbol tables so their
+// full-name spaces never collide. Keyed by fully-qualified NAME (not id): copyForSlowPath renumbers
+// symbol ids when it rebuilds from the payload, so the prevGS snapshot and the post-resolve newGS
+// snapshot must be matched name-to-name. O(nSymbols) in the locInA scan; the expensive show() only
+// runs for the (few) A-file symbols.
+template <typename F>
+void forEachAffectedTypedSymbol(const core::GlobalState &gs, const UnorderedSet<core::FileRef> &affected, F &&cb) {
+    for (uint32_t i = 1; i < gs.methodsUsed(); i++) {
+        auto ref = core::MethodRef::fromRaw(i);
+        auto data = ref.data(gs);
+        if (!anyLocInAffected(data->locs(), affected)) {
+            continue;
+        }
+        cb('M', ref.showFullName(gs), methodTypeShow(gs, ref), data->name);
+    }
+    for (uint32_t i = 1; i < gs.fieldsUsed(); i++) {
+        auto ref = core::FieldRef::fromRaw(i);
+        auto data = ref.data(gs);
+        if (!anyLocInAffected(data->locs(), affected)) {
+            continue;
+        }
+        std::string show = data->resultType != nullptr ? data->resultType.show(gs) : "";
+        cb('F', ref.showFullName(gs), std::move(show), data->name);
+    }
+    for (uint32_t i = 1; i < gs.typeMembersUsed(); i++) {
+        auto ref = core::TypeMemberRef::fromRaw(i);
+        auto data = ref.data(gs);
+        if (!anyLocInAffected(data->locs(), affected)) {
+            continue;
+        }
+        std::string show = data->resultType != nullptr ? data->resultType.show(gs) : "";
+        cb('T', ref.showFullName(gs), std::move(show), data->name);
+    }
+}
+
+// A stable-key snapshot of the resolved-type shows of every A-file symbol, taken from prevGS BEFORE
+// copyForSlowPath. The value is the MULTISET of shows per (kind,fullName) so that method
+// redefinitions that share a demangled full name are diffed as a group -- a set/last-wins map could
+// silently miss a flip; the multiset comparison is conservative (never misses).
+using OptbTypeSnapshot = UnorderedMap<std::string, std::vector<std::string>>;
+
+std::string optbKey(char kind, const std::string &fullName) {
+    std::string key;
+    key.reserve(fullName.size() + 1);
+    key += kind;
+    key += fullName;
+    return key;
+}
+
+OptbTypeSnapshot snapshotAffectedTypeShows(const core::GlobalState &gs, const UnorderedSet<core::FileRef> &affected) {
+    OptbTypeSnapshot snap;
+    forEachAffectedTypedSymbol(gs, affected, [&](char kind, std::string fullName, std::string show, core::NameRef) {
+        snap[optbKey(kind, fullName)].push_back(std::move(show));
+    });
+    for (auto &entry : snap) {
+        fast_sort(entry.second);
+    }
+    return snap;
+}
+
+// After the whole-workspace resolve, diff newGS's A-file symbol type shows against the prevGS
+// snapshot. A "flip" is any pre-existing (kind,fullName) whose multiset of shows changed. Collects
+// the flipped symbols' NAME hashes (for the Gate (b) reverse-call check). Returns whether any flip
+// occurred. Net-new symbols (a fullName absent from prevGS) are ignored -- they cannot be inferred
+// through by the complement (nothing pre-existing named them).
+bool affectedTypesFlipped(const core::GlobalState &gs, const UnorderedSet<core::FileRef> &affected,
+                          const OptbTypeSnapshot &prevSnapshot,
+                          std::vector<core::WithoutUniqueNameHash> &flippedNames) {
+    UnorderedMap<std::string, std::vector<std::string>> cur;
+    UnorderedMap<std::string, core::NameRef> keyToName;
+    forEachAffectedTypedSymbol(gs, affected,
+                               [&](char kind, std::string fullName, std::string show, core::NameRef name) {
+                                   auto key = optbKey(kind, fullName);
+                                   cur[key].push_back(std::move(show));
+                                   keyToName[key] = name;
+                               });
+    bool flipped = false;
+    for (auto &entry : cur) {
+        auto prevIt = prevSnapshot.find(entry.first);
+        if (prevIt == prevSnapshot.end()) {
+            // Net-new (kind,fullName): not pre-existing, cannot be a flip.
+            continue;
+        }
+        fast_sort(entry.second);
+        if (entry.second != prevIt->second) {
+            flipped = true;
+            auto name = keyToName[entry.first];
+            auto nh = core::WithoutUniqueNameHash(gs, name);
+            if (nh.isDefined()) {
+                flippedNames.push_back(nh);
+            }
+        }
+    }
+    return flipped;
+}
+
+// Gate (b) reverse-call check: a complement file can only infer through a flipped symbol by NAMING
+// it, which records the name in that file's usages.nameHashes. Returns true iff some complement file
+// (a workspace file not in A) names a flipped symbol -> Option B is INELIGIBLE. Runs only when a flip
+// exists; one-hop sorted name-hash intersection, same machinery as fastPathFilesToTypecheck.
+bool complementNamesFlippedSymbol(const core::GlobalState &gs, const UnorderedSet<core::FileRef> &affected,
+                                  const std::vector<core::FileRef> &workspaceFiles,
+                                  std::vector<core::WithoutUniqueNameHash> flippedNames) {
+    core::WithoutUniqueNameHash::sortAndDedupe(flippedNames);
+    if (flippedNames.empty()) {
+        return false;
+    }
+    for (auto file : workspaceFiles) {
+        if (!file.exists() || affected.contains(file)) {
+            continue;
+        }
+        const auto &fileHash = file.data(gs).getFileHash();
+        if (fileHash == nullptr) {
+            // Cannot prove this complement file does NOT name a flipped symbol -> be conservative and
+            // treat it as if it does (Option B ineligible -> honest full slow path). Sound by default.
+            return true;
+        }
+        if (LSPFileUpdates::nameHashesIntersect(flippedNames, fileHash->usages.nameHashes)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Test-only decision dump (like maybeDumpAffectedSet): inert unless SORBET_OPTB_OUT is set. The audit
+// harness (run_optb.rb / run_gateb.rb) reads {applied, flipped} to assert eligibility + soundness.
+void maybeDumpOptb(uint32_t epoch, bool candidate, bool flipped, bool complementNamed, bool applied,
+                   size_t affectedSize) {
+    const char *out = std::getenv("SORBET_OPTB_OUT");
+    if (out == nullptr || out[0] == '\0') {
+        return;
+    }
+    std::ofstream ofs(out, std::ios::app);
+    if (ofs) {
+        ofs << fmt::format("{{\"epoch\":{},\"candidate\":{},\"flipped\":{},\"complementNamed\":{},\"applied\":{},"
+                           "\"affectedSize\":{}}}\n",
+                           epoch, candidate ? "true" : "false", flipped ? "true" : "false",
+                           complementNamed ? "true" : "false", applied ? "true" : "false", affectedSize);
+    }
+}
+
 void sendTypecheckInfo(const LSPConfiguration &config, const core::GlobalState &gs, SorbetTypecheckRunStatus status,
                        TypecheckingPath typecheckingPath, vector<core::FileRef> filesTypechecked,
                        core::packages::Stratum startingStratum) {
@@ -621,11 +827,39 @@ pair<bool, core::packages::Stratum> LSPTypechecker::runSlowPath(LSPFileUpdates &
     // computeAffectedSetForSlowPath and both are gone after the copyForSlowPath exchange below.
     // This does not (yet) change the fast/slow decision; Phase 4 is what consumes it.
     optional<LSPFileUpdates::ComputeAffectedSetResult> affectedSet;
+
+    // Option B (dossier 01 §"Option B spike"): decide, from the edit's shape, whether this slow path is
+    // eligible to typecheck ONLY the affected set A and reuse the complement's persisted diagnostics.
+    // The prevGS type-show snapshot MUST be taken here, while `*this->gs` is still the previous resolved
+    // table, BEFORE copyForSlowPath rebuilds the user symbol table from the payload. Only a cancelable,
+    // provably-safe net-new-leaf edit (capped==false) in single-stratum (non-packages) mode is even a
+    // candidate; capped/ineligible edits pay nothing and take today's full slow path unchanged.
+    const auto optbMode = readOptbMode();
+    bool optbCandidate = false;
+    UnorderedSet<core::FileRef> optbAffectedFiles;
+    OptbTypeSnapshot optbPrevShows;
+    // Set inside the commit lambda at the typecheck site; consumed in the committed block below.
+    bool optbApplied = false;
+    bool optbFlipped = false;
+    bool optbComplementNamed = false;
+
     ENFORCE(this->cancellationUndoState == nullptr);
     if (cancelable) {
         timeit.setTag("cancelable", "true");
 
         affectedSet = LSPFileUpdates::computeAffectedSetForSlowPath(*this->gs, *this->config, updates);
+
+        optbCandidate = optbMode != OptbMode::Off && affectedSet.has_value() && !affectedSet->exceededCap &&
+                        !this->config->opts.cacheSensitiveOptions.sorbetPackages;
+        if (optbCandidate) {
+            for (auto fref : affectedSet->files) {
+                if (fref.exists()) {
+                    optbAffectedFiles.insert(fref);
+                }
+            }
+            // prevGS snapshot of every A-file symbol's resolved-type show (id-independent keys).
+            optbPrevShows = snapshotAffectedTypeShows(*this->gs, optbAffectedFiles);
+        }
 
         startingStratum = determineStartingStratum(*this->gs, this->fileToStratum, this->lastStratum, updates);
 
@@ -932,7 +1166,53 @@ pair<bool, core::packages::Stratum> LSPTypechecker::runSlowPath(LSPFileUpdates &
                 return currentStratum;
             }
 
-            auto sorted = sortParsedFiles(*gs, *errorReporter, move(maybeResolved.result()));
+            // Option B eligibility + A-only typecheck (dossier 01 §"Option B spike"). We are past the
+            // whole-workspace resolve, so `*gs` (newGS) holds the complete, byte-identical resolved
+            // table; typechecking only A against it yields A's honest diagnostics, and the complement's
+            // prior client diagnostics persist (never re-flushed). Gate: only in single-stratum mode, and
+            // only when no pre-existing A-symbol's resolved type flips in a way a complement infers
+            // through (Gate (b)). const_typeflow is excluded here (CTProvider#make flips; use.rb names
+            // make). Anything not proven eligible falls through to today's whole-workspace typecheck.
+            auto resolved = move(maybeResolved.result());
+            if (optbCandidate && numStrata == 1) {
+                std::vector<core::WithoutUniqueNameHash> flippedNames;
+                const bool flipped = affectedTypesFlipped(*gs, optbAffectedFiles, optbPrevShows, flippedNames);
+                bool eligible;
+                bool complementNamed = false;
+                switch (optbMode) {
+                    case OptbMode::Force:
+                        eligible = true; // no flip gate -- BITE control only
+                        break;
+                    case OptbMode::GateA:
+                        eligible = !flipped; // any flip is ineligible
+                        break;
+                    case OptbMode::GateB:
+                    case OptbMode::Off: // Off never reaches here (optbCandidate is false)
+                        if (!flipped) {
+                            eligible = true;
+                        } else {
+                            complementNamed = complementNamesFlippedSymbol(*gs, optbAffectedFiles, this->workspaceFiles,
+                                                                           flippedNames);
+                            eligible = !complementNamed;
+                        }
+                        break;
+                }
+                optbFlipped = flipped;
+                optbComplementNamed = complementNamed;
+                if (eligible) {
+                    std::vector<ast::ParsedFile> affectedOnly;
+                    affectedOnly.reserve(optbAffectedFiles.size());
+                    for (auto &pf : resolved) {
+                        if (optbAffectedFiles.contains(pf.file)) {
+                            affectedOnly.push_back(move(pf));
+                        }
+                    }
+                    resolved = move(affectedOnly);
+                    optbApplied = true;
+                }
+            }
+
+            auto sorted = sortParsedFiles(*gs, *errorReporter, move(resolved));
             pipeline::typecheck(*gs, move(sorted), config->opts, workers, cancelable, currentStratum, preemptManager);
         }
 
@@ -949,13 +1229,24 @@ pair<bool, core::packages::Stratum> LSPTypechecker::runSlowPath(LSPFileUpdates &
     if (committed) {
         prodCategoryCounterInc("lsp.updates", "slowpath");
         // Incremental-resolver gate instrumentation (see dossier 01). The honest slow path re-derives
-        // the resolved symbol table from the payload for the whole workspace and reuses no prior
-        // resolved table, so every committed slow path is a resolved_table.reuse MISS whose affected
-        // set is the entire workspace. Later phases that reuse a persisted/partial resolved table flip
-        // this to a "hit" and shrink slow_path.affected_files toward the true fan-out; these counters
-        // are the A/B substrate for that work and the falsification harness's fallback assertions.
-        prodCategoryCounterInc("resolved_table.reuse", "miss");
-        prodCounterAdd("slow_path.affected_files", this->workspaceFiles.size());
+        // the resolved symbol table from the payload for the whole workspace. Today it typechecks the
+        // whole workspace too (resolved_table.reuse MISS). Option B (below) flips this to a "hit": on an
+        // eligible net-new-leaf edit it typechecks ONLY the affected set A and reuses the complement's
+        // persisted diagnostics, so slow_path.affected_files shrinks toward the true fan-out. This
+        // counter is the A/B substrate and the falsification harness's full-slow-path assertion surface
+        // (every capped/ineligible edit stays a MISS).
+        if (optbApplied) {
+            prodCategoryCounterInc("resolved_table.reuse", "hit");
+            prodCounterAdd("slow_path.affected_files", optbAffectedFiles.size());
+            // The complement was NOT re-typechecked/re-published; re-adopt its still-displayed
+            // diagnostics into this full-typecheck epoch so clientErrorCount stays exact (dossier 01).
+            this->errorReporter->adoptPersistedComplementErrors(updates.epoch);
+        } else {
+            prodCategoryCounterInc("resolved_table.reuse", "miss");
+            prodCounterAdd("slow_path.affected_files", this->workspaceFiles.size());
+        }
+        maybeDumpOptb(updates.epoch, optbCandidate, optbFlipped, optbComplementNamed, optbApplied,
+                      optbAffectedFiles.size());
         // Phase-2 gate instrumentation: the size of the transitively-closed affected set computed
         // above (vs. slow_path.affected_files = the whole workspace re-typechecked today). Phase 4
         // is what makes the slow path actually reuse the complement of this set. FileRefs are stable

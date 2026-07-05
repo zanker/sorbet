@@ -61,6 +61,24 @@ public:
     void endEpoch(uint32_t epoch, bool committed = true);
     uint32_t lastDiagnosticEpochForFile(core::FileRef file);
 
+    // Option B (dossier 01): re-adopt the complement's still-displayed diagnostics into a full-typecheck
+    // epoch that only re-typechecked (and thus only re-pushed) a subset of files.
+    //
+    // A committed slow path calls beginEpoch(isIncremental=false), which zeroes clientErrorCount and
+    // advances lastFullTypecheckEpoch to `epoch` on the promise that EVERY file will be re-typechecked
+    // and re-pushed. An Option-B slow path breaks that promise: it re-typechecks only the affected set A
+    // (whose files were re-pushed and are counted) and deliberately leaves the complement un-typechecked
+    // and un-re-published -- Gate (b) proves the complement's diagnostics are unchanged, so its prior
+    // publishes remain valid and displayed. Without this call, those still-displayed complement errors
+    // would be silently dropped from clientErrorCount (an undercount that relaxes the global error cap).
+    //
+    // This restores the exact post-state an honest full typecheck (that reproduced identical complement
+    // diagnostics) would leave: for every file that still displays errors but was NOT re-pushed this epoch
+    // (lastReportedEpoch < epoch), fold its error count back into clientErrorCount and stamp it into the
+    // current epoch. Idempotent, and never touches A's files (they carry lastReportedEpoch == epoch).
+    // `epoch` MUST be the current lastFullTypecheckEpoch (i.e. the just-committed slow path's epoch).
+    void adoptPersistedComplementErrors(uint32_t epoch);
+
     // Sanity checks error count data.
     void sanityCheck() const;
 };

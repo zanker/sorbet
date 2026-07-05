@@ -88,6 +88,11 @@ public:
         std::vector<core::FileRef> extraFiles;
     };
 
+    // Sorted-set intersection over two name-hash vectors (both MUST be sorted ascending). Used by the
+    // fast-path fan-out and by the Option-B Gate (b) reverse-call check (dossier 01).
+    static bool nameHashesIntersect(const std::vector<core::WithoutUniqueNameHash> &changed,
+                                    const std::vector<core::WithoutUniqueNameHash> &used);
+
     // It would be nice to have this accept `...<const core::File>...`
     // As written, it's possible to mutate the files, but that's not intentional.
     static FastPathFilesToTypecheckResult

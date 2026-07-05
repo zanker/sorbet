@@ -123,6 +123,11 @@ private:
 
 } // namespace
 
+bool LSPFileUpdates::nameHashesIntersect(const vector<core::WithoutUniqueNameHash> &changed,
+                                         const vector<core::WithoutUniqueNameHash> &used) {
+    return intersects(changed, used);
+}
+
 LSPFileUpdates::FastPathFilesToTypecheckResult
 LSPFileUpdates::fastPathFilesToTypecheck(const core::GlobalState &gs, const LSPConfiguration &config,
                                          const vector<shared_ptr<core::File>> &updatedFiles,

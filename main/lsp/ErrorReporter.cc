@@ -271,6 +271,21 @@ uint32_t ErrorReporter::lastDiagnosticEpochForFile(core::FileRef file) {
     return getFileErrorStatus(file).lastReportedEpoch;
 }
 
+void ErrorReporter::adoptPersistedComplementErrors(uint32_t epoch) {
+    // Only meaningful right after the committing slow path advanced lastFullTypecheckEpoch to `epoch`.
+    ENFORCE(epoch == this->lastFullTypecheckEpoch);
+    for (auto &fileErrorStatus : this->fileErrorStatuses) {
+        // A's files were re-pushed this epoch (lastReportedEpoch == epoch) and are already counted; the
+        // complement retains an earlier lastReportedEpoch. Fold each still-displayed complement file's
+        // error count back in and stamp it into this epoch so clientErrorCount == total displayed errors.
+        if (fileErrorStatus.errorCount > 0 && fileErrorStatus.lastReportedEpoch < epoch) {
+            this->clientErrorCount += fileErrorStatus.errorCount;
+            fileErrorStatus.lastReportedEpoch = epoch;
+        }
+    }
+    sanityCheck();
+}
+
 void ErrorReporter::sanityCheck() const {
     if constexpr (!debug_mode) {
         return;
