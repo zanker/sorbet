@@ -10,6 +10,10 @@ class T::Private::Types::NotTyped < T::Types::Base
     nil
   end
 
+  def build_lazy_fields
+    nil
+  end
+
   # overrides Base
   def name
     "<NOT-TYPED>"

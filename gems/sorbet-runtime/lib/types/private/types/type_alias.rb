@@ -25,6 +25,11 @@ module T::Private::Types
       nil
     end
 
+    def build_lazy_fields
+      # `T::Utils.run_all_type_alias_blocks` resolves the aliased type.
+      nil
+    end
+
     def aliased_type
       @aliased_type ||= T::Utils.coerce(@callable.call)
     end

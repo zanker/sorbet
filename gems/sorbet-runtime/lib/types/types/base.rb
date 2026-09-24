@@ -39,6 +39,23 @@ module T::Types
       raise NotImplementedError
     end
 
+    # Force every lazily-initialized field of this type to be built, including
+    # memoized fields like names that `build_type` leaves alone.
+    # It's unusual to call this directly; you probably want to call it indirectly via `T::Utils.build_all_types`.
+    define_method(:build_lazy_fields) do
+      raise NotImplementedError
+    end
+
+    # Only inner types that coercion may have just created are followed; every
+    # other inner type already existed, so the heap walk in
+    # `T::Utils.build_all_types` reaches it on its own.
+    private def build_inner_lazy_fields(inner)
+      case inner
+      when T::Types::Simple, T::Types::FixedArray, T::Types::FixedHash, T::Types::Proc
+        inner.build_lazy_fields
+      end
+    end
+
     # Equality is based on name, so be sure the name reflects all relevant state when implementing.
     define_method(:name) do
       raise NotImplementedError

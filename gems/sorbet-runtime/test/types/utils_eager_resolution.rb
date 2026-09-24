@@ -24,5 +24,12 @@ module Opus::Types::Test
       assert(status.success?, "fixture failed (exit #{status.exitstatus}): #{result}")
       assert_equal("PASS\n", result)
     end
+
+    it 'every type class implements build_lazy_fields' do
+      unimplemented = ObjectSpace.each_object(T::Types::Base.singleton_class).select do |klass|
+        klass.instance_method(:build_lazy_fields).owner == T::Types::Base
+      end
+      assert_equal([T::Types::Base], unimplemented)
+    end
   end
 end

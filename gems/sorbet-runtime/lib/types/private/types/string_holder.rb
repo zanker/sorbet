@@ -13,6 +13,10 @@ class T::Private::Types::StringHolder < T::Types::Base
     nil
   end
 
+  def build_lazy_fields
+    nil
+  end
+
   # overrides Base
   def name
     string

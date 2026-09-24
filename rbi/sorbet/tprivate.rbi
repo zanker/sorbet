@@ -21,6 +21,9 @@ class T::Private::Types::TypeAlias < T::Types::Base
   sig { override.void }
   def build_type; end
 
+  sig { override.void }
+  def build_lazy_fields; end
+
   sig {returns(T::Types::Base)}
   def aliased_type; end
 

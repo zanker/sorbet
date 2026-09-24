@@ -481,6 +481,15 @@ module T::Utils
   # optimize for first-call/first-request latency.
   sig { void }
   def self.eagerly_define_all_lazy_props_methods!; end
+
+  # Force every type object in the process to build its lazily-initialized
+  # fields, so that forked workers don't write onto shared type objects.
+  #
+  # Call this after `run_all_sig_blocks`, `run_all_type_alias_blocks`, and
+  # `eagerly_define_all_lazy_props_methods!`, which create type objects of their
+  # own, but before forking workers.
+  sig { void }
+  def self.build_all_types; end
 end
 
 

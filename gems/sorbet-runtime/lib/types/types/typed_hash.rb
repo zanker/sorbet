@@ -26,6 +26,14 @@ module T::Types
       @type ||= T::Utils.coerce([keys, values])
     end
 
+    # overrides TypedEnumerable
+    def build_lazy_fields
+      build_inner_lazy_fields(keys)
+      build_inner_lazy_fields(values)
+      build_inner_lazy_fields(type)
+      nil
+    end
+
     # overrides Base
     def name
       "T::Hash[#{keys.name}, #{values.name}]"

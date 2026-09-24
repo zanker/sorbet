@@ -16,6 +16,11 @@ module T::Types
       nil
     end
 
+    def build_lazy_fields
+      build_inner_lazy_fields(type)
+      nil
+    end
+
     # overrides Base
     def name
       "T::Class[#{type.name}]"

@@ -17,6 +17,14 @@ module T::Types
       nil
     end
 
+    def build_lazy_fields
+      # A frozen type can't memoize, and `NilClass` has no `T.nilable` form.
+      return if frozen? || @raw_type.equal?(NilClass)
+      name
+      to_nilable.types
+      nil
+    end
+
     # overrides Base
     def name
       # Memoize to mitigate pathological performance with anonymous modules (https://bugs.ruby-lang.org/issues/11119)

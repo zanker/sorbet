@@ -18,7 +18,9 @@ T::Utils.run_all_type_alias_blocks
 # Force all T::Struct classes to generate their specialized serialization methods
 T::Utils.eagerly_define_all_lazy_props_methods!
 
-# Force every type object to build its lazily-initialized fields
+# Force every type object to build its lazily-initialized fields.
+# Run this last: the methods above create type objects, and this only builds
+# the type objects that already exist.
 T::Utils.build_all_types
 ```
 
@@ -63,3 +65,5 @@ T::Utils.build_all_types
 ```
 
 Type objects initialize lazily: composite types like `T.any` and `T::Array` coerce the types they wrap on first use, and simple types memoize their name and `T.nilable` form. In a forked worker, that first use writes onto a type object shared with the parent, copying the memory page that holds it. This method builds those fields for every type object in the process up front, so the pages stay shared after forking.
+
+Call it after the other methods on this page, since they create type objects of their own.

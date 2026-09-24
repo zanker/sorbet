@@ -22,6 +22,11 @@ module T::Types
       nil
     end
 
+    def build_lazy_fields
+      name
+      nil
+    end
+
     # overrides Base
     def valid?(obj)
       @values.member?(obj)

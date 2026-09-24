@@ -23,6 +23,10 @@ module T::Types
       nil
     end
 
+    def build_lazy_fields
+      nil
+    end
+
     def valid?(obj)
       true
     end
